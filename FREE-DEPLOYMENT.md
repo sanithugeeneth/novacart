@@ -5,6 +5,19 @@ still pending. Use a Render **Free** Node service, external **Neon Free**
 PostgreSQL, **Brevo Free** HTTPS email and Stripe **test mode**. Stay within
 provider limits; this guide does not require buying or upgrading a plan.
 
+### COD-only assessment option (new database)
+
+For a store using only local stock, set `CHECKOUT_MODE=cod_only`, omit the
+two Stripe variables and skip the Stripe setup and acceptance steps below.
+When using the Blueprint, remove its two Stripe prompts in a copy of the file
+and add this setting, or use the manual setup. This option hides card checkout
+and refuses new Stripe orders. Keep all email, MFA, database and HTTPS checks.
+Use the default `card_and_cod` mode and Stripe test credentials to assess cards.
+Do not remove provider credentials needed to reconcile existing card orders.
+The checkout setting does not change a hosting provider's billing verification.
+If service creation is blocked, the repository and local preview remain usable;
+neither is a public deployment.
+
 ## 1. Prepare private accounts
 
 1. Create a Neon Free project/database. In Connect, copy its PostgreSQL
@@ -15,7 +28,7 @@ provider limits; this guide does not require buying or upgrading a plan.
    an **API key**, not an SMTP password. Set `MAIL_FROM` to that approved sender,
    for example `NovaCart <your-verified-address>`. Render Free blocks outbound
    SMTP ports, so use `MAIL_PROVIDER=brevo`. Sender approval and plan quotas apply.
-3. Obtain Stripe sandbox/test credentials. Production startup requires a real
+3. Obtain Stripe sandbox/test credentials. Card-enabled startup requires a real
    test API key and the correct endpoint signing secret. Do not use fake keys.
 4. Choose a new private admin password with 12+ characters, a letter, number and
    symbol. Do not reuse a password shared in chat. From a private local `.env`

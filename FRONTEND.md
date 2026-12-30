@@ -14,6 +14,7 @@ The frontend is HTML, CSS and browser JavaScript served by the same Express appl
 | Main design | [styles.css](New%20folder/styles.css), [forma-ui.css](New%20folder/forma-ui.css) |
 | Motion | [motion.css](New%20folder/motion.css), [motion.js](New%20folder/motion.js) |
 | Sign-in and authentication UI | [login.html](New%20folder/login.html), [auth.js](New%20folder/auth.js) |
+| Checkout attempt storage and cart updates | [checkout-state.js](New%20folder/checkout-state.js) |
 | Customer orders | [orders.html](New%20folder/orders.html), [orders.js](New%20folder/orders.js) |
 | Seller workspace | [seller.html](New%20folder/seller.html), [seller.js](New%20folder/seller.js), [seller-catalog.js](New%20folder/seller-catalog.js) |
 | Admin workspace | [admin.html](New%20folder/admin.html), [admin.js](New%20folder/admin.js) |
@@ -32,3 +33,11 @@ Review mobile and desktop layouts and the page-animation preference. Screenshot 
 The canonical `/p/...` product pages also use [backend-rendered product content](New%20folder/services/product-pages.js). Frontend and backend are intentionally connected.
 
 For the certificate's frontend GitHub field, this guide identifies and links the frontend source in the shared repository. Separate-repository acceptance must be confirmed with the reviewing team.
+
+
+## Checkout review
+
+1. Add a product and open checkout. Change the destination or delivery method to request a new total. The submit button stays disabled while a quote is pending. A price change at submit requires review.
+2. Choose COD. A successful checkout opens Orders; use the same browser for guest tracking and invoices. Guests cannot cancel or request a return through account-only controls.
+3. If a response is lost, reopen checkout with the same details and retry. A pending attempt stores an opaque fingerprint, cart lines, method, quote ID and random request key, not a plaintext delivery address or email.
+4. In a configured Stripe test environment, return from Checkout before and after the signed payment notification. The success URL alone must not clear the bag. Refresh tracking if confirmation is delayed.

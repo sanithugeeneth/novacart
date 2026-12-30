@@ -1,6 +1,6 @@
 # NovaCart — Full-stack E-commerce Assessment Project
 
-NovaCart is a full-stack shopping and seller-management project. The checked-in application version is **21.9.0**.
+NovaCart is a full-stack shopping and seller-management project. The checked-in application version is **22.0.0**.
 
 ## Assessment links
 
@@ -25,6 +25,14 @@ NovaCart is a full-stack shopping and seller-management project. The checked-in 
 - Express API, PostgreSQL storage, session authentication and admin MFA.
 
 External payment, email, OAuth and supplier features need their own provider configuration and verification. Seller payout records do not send bank transfers.
+
+## Checkout and operations in 22.0
+
+- The [storefront](FRONTEND.md) requests delivery and tax totals from the server, reuses a checkout attempt on retry, and waits for payment confirmation before removing purchased items.
+- Guests can see their own new orders, shipments and invoices in the original browser. Registered customers can cancel eligible orders.
+- [Backend operations](BACKEND.md#operating-the-store) include Stripe cancellation and refund review, COD collection, coupon release, loyalty corrections and seller payout reconciliation.
+- [Supplier operations](New%20folder/SUPPLIER-OPERATIONS-v21.8.md) distinguish provider-confirmed status from tasks requiring action in the supplier account.
+- New database columns are additive. Run `npm run db:migrate` before starting the updated app; `npm run start:prod` does this automatically.
 
 ## Technology
 
@@ -100,7 +108,7 @@ The [root render.yaml](render.yaml) points Render to `New folder`, uses `npm ci 
 
 The template provisions **paid** web/database resources if applied. Review the provider's current total before creating resources. Automatic deployment is off. There is no approved hosting purchase or completed deployment recorded here.
 
-Production startup requires HTTPS, database access, business/contact settings, a strong private admin password, admin MFA, a configured email provider and Stripe configuration. Stripe test keys can support an assessment deployment, but no real customer charges should be accepted for the demo. Never use fake credentials to make readiness checks appear complete.
+Production startup requires HTTPS, database access, business/contact settings, a strong private admin password, admin MFA, a configured email provider and an explicit payment setup. For a new COD-only assessment, use `CHECKOUT_MODE=cod_only` with local stock. The default `card_and_cod` mode requires Stripe. Stripe test keys can support an assessment deployment, but no real customer charges should be accepted for the demo. Never use fake credentials to make readiness checks appear complete.
 
 See [deployment instructions](New%20folder/DEPLOYMENT-v20.1.md). Keep passwords, database URLs and provider keys in private hosting settings, not in this repository.
 
