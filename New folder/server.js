@@ -1,3 +1,6 @@
+import {countryCode,countryRates} from './services/countries.js';
+import {settleLoyalty,adjustLoyalty} from './services/loyalty.js';
+import {configureAdmin} from './services/admin-credentials.js';
 import {adminEmailOtp} from './services/admin-email-otp.js';
 import {publicProduct,productPath,renderProductPage} from './services/product-pages.js';
 import {registerSellerProducts} from './services/seller-products.js';
@@ -58,15 +61,15 @@ if(ADMIN_MFA_METHOD==='email'&&!ADMIN_MFA_REQUIRED)throw new Error('Email OTP re
 const ADMIN_MFA_SECRET = String(env.ADMIN_MFA_SECRET || '');
 const SESSION_IDLE_MINUTES = Math.max(5, Number(env.SESSION_IDLE_MINUTES || 1440));
 const ORDER_RETURN_WINDOW_DAYS = Math.max(0, Number(env.ORDER_RETURN_WINDOW_DAYS || RETURNS_DAYS));
-let TAX_RATES = {}; try { TAX_RATES = JSON.parse(env.TAX_RATES_JSON || '{}'); } catch { TAX_RATES = {}; }
-let SHIPPING_ZONES = {}; try { SHIPPING_ZONES = JSON.parse(env.SHIPPING_ZONES_JSON || '{}'); } catch { SHIPPING_ZONES = {}; }
+let TAX_RATES = {}; try { TAX_RATES = countryRates(env.TAX_RATES_JSON || '{}'); } catch { TAX_RATES = {}; }
+let SHIPPING_ZONES = {}; try { SHIPPING_ZONES = countryRates(env.SHIPPING_ZONES_JSON || '{}'); } catch { SHIPPING_ZONES = {}; }
 
 if (isProd) {
   for (const key of ['DATABASE_URL', 'PUBLIC_BASE_URL', 'ADMIN_EMAIL', 'ADMIN_PASSWORD', 'BUSINESS_COUNTRY', 'BUSINESS_ADDRESS', 'SUPPORT_EMAIL']) {
     if (!env[key]) throw new Error(`${key} must be configured in production`);
   }
   if (!BASE.startsWith('https://')) throw new Error('PUBLIC_BASE_URL must use https:// in production');
-  if (!passwordStrong(env.ADMIN_PASSWORD, ADMIN_PASSWORD_MIN)) throw new Error(`ADMIN_PASSWORD must be at least ${ADMIN_PASSWORD_MIN} characters and include a letter, number and symbol`);
+  if (Buffer.byteLength(env.ADMIN_PASSWORD)>72 || !passwordStrong(env.ADMIN_PASSWORD, ADMIN_PASSWORD_MIN)) throw new Error(`ADMIN_PASSWORD must be at least ${ADMIN_PASSWORD_MIN} characters and include a letter, number and symbol`);
   if (ADMIN_MFA_REQUIRED && ADMIN_MFA_METHOD==='totp' && !ADMIN_MFA_SECRET) throw new Error('ADMIN_MFA_SECRET is required when ADMIN_MFA_REQUIRED=true');
   if (!METRICS_TOKEN) throw new Error('METRICS_TOKEN is required in production');
   if (!/^[A-Z]{3}$/.test(CURRENCY.toUpperCase())) throw new Error('CURRENCY must be a 3-letter ISO code.');
@@ -82,6 +85,10 @@ const pool = deps.pool || new Pool({
 });
 const stripe = deps.stripe !== undefined ? deps.stripe : (env.STRIPE_SECRET_KEY ? new Stripe(env.STRIPE_SECRET_KEY,{timeout:15000,maxNetworkRetries:1}) : null);
 
+const checkoutMode = env.CHECKOUT_MODE || 'card_and_cod';
+if(!['card_and_cod','cod_only'].includes(checkoutMode))throw new Error('Invalid CHECKOUT_MODE.');
+// Existing card orders must still receive signed notifications and refunds.
+const cardPayments = Boolean(stripe) && checkoutMode!=='cod_only';
 const mailer = deps.mailer || createMailer(env, {fetchImpl: deps.mailFetch});
 
 const app = express();
@@ -135,7 +142,7 @@ function toPositiveInt(v, fallback = 0, max = 1000000) { const n = Number(v); re
 function cookieOptions() { return { httpOnly: true, secure: isProd, sameSite: 'lax', path: '/', maxAge: SESSION_DAYS * 86400000 }; }
 function isValidIdempotencyKey(v) { return typeof v === 'string' && /^[A-Za-z0-9._:-]{8,120}$/.test(v); }
 function passwordStrong(v,min){const p=String(v||'');return p.length>=min && /[A-Za-z]/.test(p) && /\d/.test(p) && /[^A-Za-z0-9]/.test(p);}
-function normalizeCountry(v){return safeText(v,80).trim().toUpperCase();}
+function normalizeCountry(v){return countryCode(safeText(v,80));}
 function phoneOk(v){const p=safeText(v,40);return !p || /^\+?[0-9 ()\-]{7,25}$/.test(p);}
 function postalOk(v,country){const p=safeText(v,20); if(!p) return false; if(country==='LK') return /^\d{5}$/.test(p); return /^[A-Za-z0-9 -]{3,12}$/.test(p);}
 function urlOk(v){try{const u=new URL(String(v));return ['http:','https:'].includes(u.protocol);}catch{return false;}}
@@ -186,6 +193,7 @@ async function createSession(req, res, userId, remember = true, mfaVerified = fa
 async function destroySession(req, res) {
   const raw = req.cookies.nc_session;
   if (raw) await pool.query('update sessions set revoked_at=now() where token_hash=$1', [hashToken(raw)]).catch(() => {});
+  res.clearCookie(guestCookie,{httpOnly:true,secure:isProd,sameSite:'lax',path:'/'});
   res.clearCookie('nc_session', { httpOnly: true, secure: isProd, sameSite: 'lax', path: '/' });
 }
 
@@ -267,23 +275,6 @@ async function processEmailOutbox() {
   }
 }
 
-async function ensureAdmin() {
-  if (!env.ADMIN_EMAIL || !env.ADMIN_PASSWORD) return;
-  const email = normalizeEmail(env.ADMIN_EMAIL);
-  const existing = await pool.query('select id,is_admin from users where email=$1', [email]);
-  if (!existing.rowCount) {
-    const hash = await bcrypt.hash(String(env.ADMIN_PASSWORD), 12);
-    await pool.query('insert into users(id,name,email,password_hash,email_verified,is_admin) values($1,$2,$3,$4,true,true)', [newId(), 'NovaCart Admin', email, hash]);
-    return;
-  }
-  if (String(env.SYNC_ADMIN_FROM_ENV || 'false').toLowerCase() === 'true') {
-    const hash = await bcrypt.hash(String(env.ADMIN_PASSWORD), 12);
-    await pool.query('update users set password_hash=$1,is_admin=true,email_verified=true,updated_at=now() where email=$2', [hash, email]);
-  } else if (!existing.rows[0].is_admin) {
-    await pool.query('update users set is_admin=true,email_verified=true,updated_at=now() where email=$1', [email]);
-  }
-}
-
 function seedProducts() {
   return [
     ['p1','aerosound-pro-wireless-headphones-p1','TECH-AERO-001','Tech','AeroSound Pro Wireless Headphones',89.99,119.99,4.9,1248,'https://images.unsplash.com/photo-1505740420928-5e560c06d30e?auto=format&fit=crop&w=1200&q=90','BESTSELLER',26,'Immersive everyday headphones with adaptive sound, soft memory-foam cushions and up to 40 hours of battery life.'],
@@ -337,25 +328,33 @@ async function releaseInventory(client, orderIdValue, actorUserId = null) {
 async function releaseCoupon(client, orderIdValue, decrementApplied=false){const r=await client.query(`select id,coupon_code,status from coupon_redemptions where order_id=$1 for update`,[orderIdValue]);if(!r.rowCount)return false;const row=r.rows[0];if(row.status==='reserved'){await client.query(`update coupon_redemptions set status='released',released_at=now() where id=$1`,[row.id]);return true;}if(decrementApplied&&row.status==='applied'){await client.query(`update coupon_redemptions set status='released',released_at=now() where id=$1`,[row.id]);await client.query(`update coupons set uses_count=greatest(uses_count-1,0) where code=$1`,[row.coupon_code]);return true;}return false;}
 async function applyReservedCoupon(client, orderIdValue){const r=await client.query(`select id,coupon_code,status from coupon_redemptions where order_id=$1 for update`,[orderIdValue]);if(!r.rowCount||r.rows[0].status!=='reserved')return false;await client.query(`update coupon_redemptions set status='applied',applied_at=now() where id=$1`,[r.rows[0].id]);await client.query(`update coupons set uses_count=uses_count+1 where code=$1`,[r.rows[0].coupon_code]);return true;}
 
+// Called under the order lock. A timeout or a completed session is never
+// evidence that the customer can no longer be charged.
+async function closeStripeCheckout(o) {
+  const id=o.payment_session_id;
+  if(!stripe||!id)throw new Error('Unlinked checkout');
+  const check=session=>{
+    if(session?.id!==id||session.metadata?.order_id!==o.id||session.client_reference_id!==o.idempotency_key)
+      throw new Error('Unverified checkout');
+    return session;
+  };
+  const ps=check(await stripe.checkout.sessions.retrieve(id));
+  if(ps.status!=='open'||ps.payment_status!=='unpaid')return ps;
+  try {return check(await stripe.checkout.sessions.expire(id));}
+  catch {return check(await stripe.checkout.sessions.retrieve(id));}
+}
 async function reconcileExpiredReservations() {
  const c=await pool.connect();let count=0;
  try {
   await c.query('begin');
   const due=await c.query("select * from orders where status='pending_payment' and payment_status='unpaid' and reservation_expires_at<now() for update skip locked limit 25");
   for(const o of due.rows){
-   if(stripe){
-    try{
-     if(!o.payment_session_id){console.error('Unlinked payment requires review',o.id);continue;}
-     const ps=await stripe.checkout.sessions.retrieve(o.payment_session_id);
-     if(ps.payment_status==='paid'){await applyStripePayment(c,ps);continue;}
-     if(ps.status==='complete')continue;
-     if(ps.status==='open')await stripe.checkout.sessions.expire(ps.id);
-    }catch(e){
-     // Only an explicit invalid expiry on a never-created session is conclusive.
-     console.error('Payment reconciliation needs retry',o.id,e.message);continue;
-    }
-   }
-   await expireOrder(c,o.id,'payment_expired','Payment reservation expired');count++;
+   let ps;
+   try {ps=await closeStripeCheckout(o);}
+   catch {console.error('Payment reconciliation needs retry',o.id);continue;}
+   if(ps.payment_status==='paid'){await applyStripePayment(c,ps);continue;}
+   if(ps.status!=='expired'||ps.payment_status!=='unpaid')continue;
+   await expireOrder(c,o.id,'payment_expired','Payment reservation expired',ps.id);count++;
   }
   await c.query("delete from sessions where expires_at<now() or revoked_at<now()-interval '30 days'");
   await c.query('commit');return count;
@@ -370,9 +369,9 @@ const validTransitions = {
   packed: new Set(['shipped','cancelled','refunded']),
   shipped: new Set(['delivered','refunded']),
   delivered: new Set(['refunded']),
-  payment_failed: new Set([]),
-  payment_expired: new Set([]),
-  cancelled: new Set([]),
+  payment_failed: new Set(['refunded']),
+  payment_expired: new Set(['refunded']),
+  cancelled: new Set(['refunded']),
   refunded: new Set([]),
 };
 
@@ -387,9 +386,11 @@ async function transitionOrder(client, id, nextStatus, actorUserId, note = '') {
 
 async function getOrderById(id) { const { rows } = await pool.query('select * from orders where id=$1', [id]); return rows[0] || null; }
 
-async function expireOrder(c,id,status,note){
+async function expireOrder(c,id,status,note,sessionId){
  const r=await c.query("select * from orders where id=$1 and status='pending_payment' and payment_status='unpaid' for update",[id]);
  if(!r.rowCount)return;
+ if(sessionId!==r.rows[0].payment_session_id||!sessionId)throw new Error('Unverified checkout expiry.');
+ await c.query("update seller_orders set status='cancelled',updated_at=now() where order_id=$1",[id]);
  await transitionOrder(c,id,status,null,note);await releaseInventory(c,id);await releaseCoupon(c,id);
  await c.query("update orders set payment_status='failed',reservation_expires_at=null where id=$1",[id]);
 }
@@ -397,14 +398,23 @@ async function applyStripePayment(c,ps){
  const id=ps.metadata?.order_id;if(!id)return;
  const r=await c.query('select * from orders where id=$1 for update',[id]);if(!r.rowCount)throw new Error('Unknown payment order.');
  const o=r.rows[0];
- if(ps.mode!=='payment'||ps.payment_status!=='paid'||String(ps.currency).toLowerCase()!==String(o.currency).trim().toLowerCase()||Number(ps.amount_total)!==Math.round(Number(o.total)*100)||ps.client_reference_id!==o.idempotency_key||(o.payment_session_id&&ps.id!==o.payment_session_id))throw new Error('Payment details do not match the order.');
+ if(o.payment_method!=='stripe'||!ps.payment_intent||ps.mode!=='payment'||ps.payment_status!=='paid'||String(ps.currency).toLowerCase()!==String(o.currency).trim().toLowerCase()||Number(ps.amount_total)!==Math.round(Number(o.total)*100)||ps.client_reference_id!==o.idempotency_key||(o.payment_session_id&&ps.id!==o.payment_session_id))throw new Error('Payment details do not match the order.');
  if(o.payment_status==='paid'||['partially_refunded','refunded'].includes(o.payment_status))return;
- if(o.status!=='pending_payment'||o.inventory_released)throw new Error('Payment received for a closed reservation; manual reconciliation required.');
+ if(o.status!=='pending_payment'||o.inventory_released){
+   // Legacy reservations may have been released without first expiring Stripe.
+   // Record the money once, but never restore stock, fulfilment or loyalty.
+   if(!['cancelled','payment_failed','payment_expired'].includes(o.status))throw new Error('Unexpected order state.');
+   await c.query("update orders set payment_status='paid',payment_intent_id=$2,payment_session_id=$3,paid_at=now(),reservation_expires_at=null,payment_failure_code='late_payment',payment_failure_message='Payment after closure. Review refund; do not ship.',updated_at=now() where id=$1",[id,ps.payment_intent,ps.id]);
+   await c.query("insert into audit_logs(action,entity_type,entity_id,details) values('late_payment','order',$1,$2)",[id,{status:o.status}]);
+   if(env.ADMIN_EMAIL)await c.query('insert into email_outbox(to_email,subject,html,text_body) values($1,$2,$3,$4)',
+    [env.ADMIN_EMAIL,'Refund review: '+id,'<p>Payment after closure. Review '+escapeHtml(id)+' before refunding. Do not ship.</p>','Review payment after closure: '+id]);
+   return;
+ }
  await c.query("update orders set status='paid',payment_status='paid',payment_intent_id=$2,payment_session_id=$3,paid_at=now(),reservation_expires_at=null,updated_at=now() where id=$1",[id,ps.payment_intent,ps.id]);
  await c.query("update seller_orders set status='paid',updated_at=now() where order_id=$1",[id]);
  await applyReservedCoupon(c,id);
  await c.query("insert into order_status_history(order_id,from_status,to_status,note) values($1,'pending_payment','paid','Verified payment received')",[id]);
- if(o.user_id){const points=Math.floor(Number(o.total)*LOYALTY_POINTS_PER_CURRENCY);await c.query('insert into loyalty_ledger(user_id,points,reason,order_id) values($1,$2,$3,$4)',[o.user_id,points,'Purchase',id]);await c.query('update users set loyalty_points=loyalty_points+$1 where id=$2',[points,o.user_id]);}
+ await settleLoyalty(c,o,LOYALTY_POINTS_PER_CURRENCY);
  const url=`${BASE}/orders.html?order=${encodeURIComponent(id)}`;
  await c.query('insert into email_outbox(to_email,subject,html,text_body) values($1,$2,$3,$4)',[o.customer_email,`Order ${id} confirmed`,`<p>Your payment was received.</p><p><a href="${escapeHtml(url)}">View your order</a></p>`,`Payment received. View your order: ${url}`]);
 }
@@ -420,7 +430,7 @@ app.post('/api/stripe/webhook',express.raw({type:'application/json',limit:'1mb'}
   if(['checkout.session.completed','checkout.session.async_payment_succeeded'].includes(event.type)){
    if(x.payment_status==='paid')await applyStripePayment(c,x);
   }else if(['checkout.session.expired','checkout.session.async_payment_failed'].includes(event.type)){
-   if(x.metadata?.order_id)await expireOrder(c,x.metadata.order_id,event.type.endsWith('expired')?'payment_expired':'payment_failed',event.type);
+   if(x.metadata?.order_id)await expireOrder(c,x.metadata.order_id,event.type.endsWith('expired')?'payment_expired':'payment_failed',event.type,x.id);
   }else if(event.type==='payment_intent.payment_failed'){
    // A declined card can be retried in the same Checkout session.
    await c.query("update orders set payment_failure_code=$2,payment_failure_message=$3 where id=$1 and status='pending_payment'",[x.metadata?.order_id||'',safeText(x.last_payment_error?.code,120),safeText(x.last_payment_error?.message,500)]);
@@ -432,6 +442,7 @@ app.post('/api/stripe/webhook',express.raw({type:'application/json',limit:'1mb'}
    if(r.rowCount){const o=r.rows[0];await recordProviderRefund(c,o,rf);
     const sum=await c.query("select coalesce(sum(amount),0) amount from refunds where order_id=$1 and status='succeeded'",[o.id]);
     const refunded=Math.round(Number(sum.rows[0].amount)*100),status=refunded>=Math.round(Number(o.total)*100)?'refunded':refunded>0?'partially_refunded':'paid';
+    await adjustLoyalty(c,o);
     if(status==='refunded'&&o.status!=='refunded')await transitionOrder(c,o.id,'refunded',null,'Refund reconciled');
     await c.query('update orders set payment_status=$1,updated_at=now() where id=$2',[status,o.id]);
    }
@@ -439,6 +450,7 @@ app.post('/api/stripe/webhook',express.raw({type:'application/json',limit:'1mb'}
    const r=await c.query('select * from orders where payment_intent_id=$1 for update',[x.payment_intent]);
    if(r.rowCount){const o=r.rows[0];let after;do{const page=await stripe.refunds.list({payment_intent:x.payment_intent,limit:100,...(after?{starting_after:after}:{})});for(const rf of page.data)await recordProviderRefund(c,o,rf);after=page.has_more?page.data.at(-1)?.id:null;}while(after);
     const sum=await c.query("select coalesce(sum(amount),0) amount from refunds where order_id=$1 and status='succeeded'",[o.id]);const refunded=Number(sum.rows[0].amount);const status=refunded>=Number(o.total)?'refunded':refunded>0?'partially_refunded':'paid';
+    await adjustLoyalty(c,o);
     if(status==='refunded'&&o.status!=='refunded')await transitionOrder(c,o.id,'refunded',null,'Refund reconciled');
     await c.query('update orders set payment_status=$1,updated_at=now() where id=$2',[status,o.id]);
    }
@@ -453,10 +465,10 @@ app.get('/api/ready', async (_req, res) => {
 app.get('/api/health', async (_req,res) => {
   try {
     const start = Date.now(); await pool.query('select 1');
-    return ok(res,{ok:true,service:'novacart',version:'21.8.0',dbLatencyMs:Date.now()-start,stripeConfigured:Boolean(stripe),mailConfigured:Boolean(mailer),currency:CURRENCY.toUpperCase(),returnsDays:RETURNS_DAYS,supportEmail:SUPPORT_EMAIL});
+    return ok(res,{ok:true,service:'novacart',version:'22.0.0',dbLatencyMs:Date.now()-start,stripeConfigured:Boolean(stripe),mailConfigured:Boolean(mailer),currency:CURRENCY.toUpperCase(),returnsDays:RETURNS_DAYS,supportEmail:SUPPORT_EMAIL});
   } catch { return fail(res,503,'Database unavailable.'); }
 });
-app.get('/api/store-config', (_req,res)=>ok(res,{name:BUSINESS_NAME,currency:CURRENCY.toUpperCase(),returnsDays:RETURNS_DAYS,supportEmail:SUPPORT_EMAIL,businessCountry:BUSINESS_COUNTRY,cardPayments:Boolean(stripe),codAvailable:true,shipping:{standard:STANDARD_SHIPPING_RATE,freeThreshold:FREE_SHIPPING_THRESHOLD,express:EXPRESS_SHIPPING_RATE},taxRate:TAX_RATE,features:{serverWishlist:true,dynamicCoupons:true,recommendations:true,productQuestions:true,sellerPayoutLedger:true}}));
+app.get('/api/store-config', (_req,res)=>ok(res,{name:BUSINESS_NAME,currency:CURRENCY.toUpperCase(),returnsDays:RETURNS_DAYS,supportEmail:SUPPORT_EMAIL,businessCountry:BUSINESS_COUNTRY,businessAddress:BUSINESS_ADDRESS,supportHours:SUPPORT_HOURS,privacyEmail:PRIVACY_EMAIL,cardPayments,codAvailable:true,shipping:{standard:STANDARD_SHIPPING_RATE,freeThreshold:FREE_SHIPPING_THRESHOLD,express:EXPRESS_SHIPPING_RATE},taxRate:TAX_RATE,features:{serverWishlist:true,dynamicCoupons:true,recommendations:true,productQuestions:true,sellerPayoutLedger:true}}));
 
 app.get('/api/categories',async(_req,res)=>{
   const {rows}=await pool.query("select min(cat) as name from products where active=true and trim(cat)<>'' group by lower(cat) order by lower(min(cat))");
@@ -564,7 +576,42 @@ app.post('/api/customer/addresses',auth,async(req,res)=>{if(!csrfOk(req))return 
 app.patch('/api/customer/addresses/:id',auth,async(req,res)=>{if(!csrfOk(req))return fail(res,403,'Invalid CSRF token.');const id=safeText(req.params.id,100);const a=req.body||{};const allowed=['label','fullName','line1','line2','city','state','postalCode','country','phone','isDefault'];if(Object.keys(a).some(k=>!allowed.includes(k)))return fail(res,400,'Invalid address fields.');const client=await pool.connect();try{await client.query('begin');if(a.isDefault)await client.query('update addresses set is_default=false,updated_at=now() where user_id=$1',[req.session.uid]);const r=await client.query(`update addresses set label=$1,full_name=$2,line1=$3,line2=$4,city=$5,state=$6,postal_code=$7,country=$8,phone=$9,is_default=coalesce($10,is_default),updated_at=now() where id=$11 and user_id=$12 returning id`,[safeText(a.label,60),safeText(a.fullName,100),safeText(a.line1,200),safeText(a.line2,200),safeText(a.city,100),safeText(a.state,100),safeText(a.postalCode,30),safeText(a.country,80),safeText(a.phone,50),a.isDefault, id, req.session.uid]);if(!r.rowCount){await client.query('rollback');return fail(res,404,'Address not found.');}await client.query('commit');return ok(res,{ok:true});}catch(e){await client.query('rollback').catch(()=>{});return fail(res,400,'Could not update address.');}finally{client.release();}});
 app.delete('/api/customer/addresses/:id',auth,async(req,res)=>{if(!csrfOk(req))return fail(res,403,'Invalid CSRF token.');const r=await pool.query('delete from addresses where id=$1 and user_id=$2 returning id',[safeText(req.params.id,100),req.session.uid]);if(!r.rowCount)return fail(res,404,'Address not found.');return ok(res,{ok:true});});
 
-app.get('/api/orders',auth,async(req,res)=>{const{rows}=await pool.query(`select o.*,coalesce(json_agg(json_build_object('productId',oi.product_id,'variantId',oi.variant_id,'title',oi.title,'image',oi.image,'qty',oi.qty,'unitPrice',oi.unit_price,'options',oi.options)) filter(where oi.id is not null),'[]') as items from orders o left join order_items oi on oi.order_id=o.id where o.user_id=$1 group by o.id order by o.created_at desc limit 200`,[req.session.uid]);const fulfillment=await customerShipments(pool,rows,BUSINESS_NAME);res.set('Cache-Control','private, no-store');return ok(res,{orders:rows.map(o=>({...o,...fulfillment.get(o.id),total:Number(o.total),subtotal:Number(o.subtotal),discount:Number(o.discount),shipping:Number(o.shipping),tax:Number(o.tax),items:o.items.map(i=>({...i,unitPrice:Number(i.unitPrice)}))}))});});
+const guestCookie=isProd?'__Host-nc_guest':'nc_guest';
+function guestProof(req,res,issue=false) {
+  let token=req.cookies[guestCookie];
+  if(typeof token!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    if(!issue)return null;
+    token=newToken();
+  }
+  if(issue)res.cookie(guestCookie,token,cookieOptions());
+  return hashToken(token);
+}
+
+// An email address or an order number is not a guest credential. Bind reads
+// to the browser that completed checkout. All writes still require auth.
+async function orderReader(req,res,next) {
+  res.set('Cache-Control','private, no-store');
+  const session=await getSession(req);
+  const guest=session?null:guestProof(req,res);
+  if(!session&&!guest)return fail(res,401,'Sign in or use your original checkout browser.');
+  req.reader={uid:session?.uid||null,guest};
+  next();
+}
+const ownerPredicate='(o.user_id=$1 or (o.user_id is null and o.guest_token_hash=$2 and o.guest_expires_at>now()))';
+app.get('/api/orders',orderReader,async(req,res)=>{
+  const {uid,guest}=req.reader;
+  const {rows}=await pool.query(`select o.id,o.status,o.payment_status,o.payment_method,o.paid_at,o.idempotency_key,
+    o.currency,o.subtotal,o.discount,o.tax,o.shipping,o.total,o.delivery,o.created_at,o.updated_at,o.courier,o.tracking_number,
+    coalesce(json_agg(json_build_object('productId',oi.product_id,'variantId',oi.variant_id,'title',oi.title,'image',oi.image,'qty',oi.qty,'unitPrice',oi.unit_price,'options',oi.options)) filter(where oi.id is not null),'[]') as items
+    from orders o left join order_items oi on oi.order_id=o.id where ${ownerPredicate}
+    group by o.id order by o.created_at desc limit 200`,[uid,guest]);
+  if(guest&&!rows.length)return fail(res,401,'Sign in or use your original checkout browser.');
+  const fulfillment=await customerShipments(pool,rows,BUSINESS_NAME);
+  return ok(res,{orders:rows.map(o=>({...o,...fulfillment.get(o.id),guest:Boolean(guest),
+    canCancel:!guest&&fulfillment.get(o.id).canCancel,total:Number(o.total),subtotal:Number(o.subtotal),
+    discount:Number(o.discount),shipping:Number(o.shipping),tax:Number(o.tax),
+    items:o.items.map(i=>({...i,unitPrice:Number(i.unitPrice)}))}))});
+});
 
 function normalizeItems(items){if(!Array.isArray(items)||!items.length||items.length>100)return null;return items.map(x=>({id:safeText(x?.id,100),variantId:safeText(x?.variantId,100),qty:Math.max(1,Math.min(20,Number(x?.qty)||1))}));}
 
@@ -574,7 +621,7 @@ async function calculateCheckout(input,client){
   for(const line of normalized){
     let p;
     if(line.variantId){
-      const r=await client.query(`select v.*,p.title as parent_title,p.image as parent_image,p.cat from product_variants v join products p on p.id=v.product_id where v.id=$1 and v.active=true and p.active=true for update`,[line.variantId]);
+      const r=await client.query(`select v.*,p.title as parent_title,p.image as parent_image,p.cat from product_variants v join products p on p.id=v.product_id where v.id=$1 and v.product_id=$2 and v.active=true and p.active=true for update`,[line.variantId,line.id]);
       p=r.rows[0];if(!p)throw new Error('A product variant in your cart is unavailable.');
       if(Number(p.stock)<line.qty)throw new Error(`${p.title} has only ${p.stock} left in stock.`);
       items.push({productId:p.product_id,variantId:p.id,title:`${p.parent_title} — ${p.title}`,image:p.image||p.parent_image,qty:line.qty,unitPrice:Number(p.price),options:p.options||{}});
@@ -585,8 +632,14 @@ async function calculateCheckout(input,client){
     }
   }
   const subtotal=money(items.reduce((s,x)=>s+x.unitPrice*x.qty,0));let discount=0;const coupon=safeText(input.coupon,40).toUpperCase();
-  if(coupon){const c=await client.query(`select * from coupons where code=$1 and active=true and (expires_at is null or expires_at>now()) and (max_uses is null or uses_count<max_uses) for update`,[coupon]);if(!c.rowCount)throw new Error('Invalid or expired coupon.');const row=c.rows[0];if(subtotal<Number(row.minimum_subtotal||0))throw new Error(`Minimum subtotal for this coupon is ${Number(row.minimum_subtotal).toFixed(2)}.`);discount=row.percent_off?money(subtotal*Number(row.percent_off)/100):Math.min(subtotal,money(Number(row.fixed_off||0)));}
-  const delivery=input.delivery==='express'?'express':'standard'; const country=safeText((input.shippingAddress||{}).country,80).toUpperCase(); const zone=SHIPPING_ZONES[country]||{}; const standardRate=Number(zone.standard ?? STANDARD_SHIPPING_RATE); const expressRate=Number(zone.express ?? EXPRESS_SHIPPING_RATE); const freeThreshold=Number(zone.freeThreshold ?? FREE_SHIPPING_THRESHOLD); const taxRate=Number(TAX_RATES[country] ?? TAX_RATE); const shipping=delivery==='express'?Math.max(0,expressRate):(subtotal-discount>=freeThreshold?0:Math.max(0,standardRate));const taxable=Math.max(0,subtotal-discount);const tax=money(taxable*Math.max(0,taxRate));const total=money(taxable+shipping+tax);return{items,subtotal,discount,shipping,tax,total,delivery,coupon};
+  if(coupon){const c=await client.query(`select * from coupons where code=$1 and active=true and (expires_at is null or expires_at>now()) and (max_uses is null or uses_count<max_uses) for update`,[coupon]);if(!c.rowCount)throw new Error('Invalid or expired coupon.');const row=c.rows[0];
+    // The coupon row lock serializes new reservations with uses and releases.
+    if(row.max_uses!==null){
+      const reserved=await client.query("select count(*)::int as n from coupon_redemptions where coupon_code=$1 and status='reserved'",[coupon]);
+      if(Number(row.uses_count)+reserved.rows[0].n>=Number(row.max_uses))throw new Error('All uses of this coupon have been claimed or reserved.');
+    }
+    if(subtotal<Number(row.minimum_subtotal||0))throw new Error(`Minimum subtotal for this coupon is ${Number(row.minimum_subtotal).toFixed(2)}.`);discount=row.percent_off?money(subtotal*Number(row.percent_off)/100):Math.min(subtotal,money(Number(row.fixed_off||0)));}
+  const delivery=input.delivery==='express'?'express':'standard'; const country=normalizeCountry(input.shippingAddress?.country); const zone=SHIPPING_ZONES[country]||{}; const standardRate=Number(zone.standard ?? STANDARD_SHIPPING_RATE); const expressRate=Number(zone.express ?? EXPRESS_SHIPPING_RATE); const freeThreshold=Number(zone.freeThreshold ?? FREE_SHIPPING_THRESHOLD); const taxRate=Number(TAX_RATES[country] ?? TAX_RATE); const shipping=money(delivery==='express'?Math.max(0,expressRate):(subtotal-discount>=freeThreshold?0:Math.max(0,standardRate)));const taxable=Math.max(0,subtotal-discount);const tax=money(taxable*Math.max(0,taxRate));const total=money(taxable+shipping+tax);return{items,subtotal,discount,shipping,tax,total,delivery,coupon};
 }
 
 function stripeLineItems(calc) {
@@ -604,21 +657,82 @@ function stripeLineItems(calc) {
  if(calc.tax)add('Tax',Math.round(calc.tax*100),1);
  return out;
 }
+function priceQuote(calc,address) {
+  const {subtotal,discount,shipping,tax,total,delivery,coupon}=calc;
+  const currency=CURRENCY.toUpperCase();
+  const items=calc.items.map(({productId,variantId,qty,unitPrice})=>({productId,variantId,qty,unitPrice}));
+  const quoteId=hashToken(JSON.stringify([currency,items,normalizeCountry(address?.country),delivery,coupon,subtotal,discount,shipping,tax,total]));
+  return {quoteId,currency,subtotal,discount,shipping,tax,total,items};
+}
+
+app.post('/api/checkout/quote',async(req,res)=>{
+  const input=req.body||{};
+  if(!normalizeCountry(input.shippingAddress?.country))return fail(res,400,'Select a delivery country.');
+  const session=await getSession(req);
+  const client=await pool.connect();
+  try {
+    await client.query('begin');
+    const calc=await calculateCheckout(input,client);
+    const quote=priceQuote(calc,input.shippingAddress);
+    await client.query('commit');
+    if(!session)guestProof(req,res,true);
+    res.set('Cache-Control','private, no-store');
+    return ok(res,quote);
+  } catch(error) {
+    await client.query('rollback').catch(()=>{});
+    return fail(res,400,error.message||'Could not calculate checkout.');
+  } finally {client.release();}
+});
+
+function intentHash(input,email,method,address) {
+  return hashToken(JSON.stringify([email,method,normalizeItems(input.items),
+    input.delivery==='express'?'express':'standard',safeText(input.coupon,40).toUpperCase(),
+    safeText(input.phone,50),safeText(input.customerName||address.fullName,100),
+    ...['fullName','line1','line2','city','state','postalCode'].map(k=>safeText(address[k],200)),
+    normalizeCountry(address.country)]));
+}
+async function replayCheckout(o,session,guest,hash,res){
+  const owner=session?o.user_id===session.uid:!o.user_id&&guest&&o.guest_token_hash===guest&&new Date(o.guest_expires_at)>new Date();
+  if(!owner||o.checkout_hash!==hash)return fail(res,409,'This checkout belongs to a different order or session.',{code:'INTENT_CONFLICT'});
+  if(['cancelled','payment_failed','payment_expired','refunded'].includes(o.status))
+    return fail(res,409,'The earlier checkout is closed. Review your bag again.',{code:'CHECKOUT_CLOSED'});
+  if(o.payment_method==='stripe'&&o.payment_status==='unpaid'){
+    try{
+      const ps=await stripe.checkout.sessions.retrieve(o.payment_session_id);
+      if(ps.status==='open'&&ps.payment_status==='unpaid'&&ps.url)return ok(res,{id:o.id,mode:'stripe',url:ps.url});
+    }catch{/* provider unavailable: never start a second charge */}
+    return fail(res,409,'Check your order status before retrying this payment.',{code:'PAYMENT_CHECK'});
+  }
+  return ok(res,{id:o.id,orderId:o.id,mode:o.payment_method,duplicate:true});
+}
+
 app.post('/api/checkout',checkoutLimiter,async(req,res)=>{
   const session=await getSession(req);if(session){req.session=session;if(!csrfOk(req))return fail(res,403,'Invalid CSRF token.');}
   const key=req.get('idempotency-key');if(!isValidIdempotencyKey(key))return fail(res,400,'A valid Idempotency-Key is required for checkout.');
   const input=req.body||{};const email=normalizeEmail(input.email||session?.email);if(!emailOk(email))return fail(res,400,'Enter a valid email address.');
   const address=input.shippingAddress||{};for(const k of ['fullName','line1','city','postalCode','country'])if(!safeText(address[k],200))return fail(res,400,`Shipping ${k} is required.`);const checkoutCountry=normalizeCountry(address.country);if(!phoneOk(input.phone||''))return fail(res,400,'Invalid phone number.');if(!postalOk(address.postalCode,checkoutCountry))return fail(res,400,'Invalid postal code.');
-  const paymentMethod=input.paymentMethod==='cod'?'cod':'stripe';if(paymentMethod==='stripe'&&!stripe)return fail(res,503,'Card payment is not configured yet.');
+  const paymentMethod=input.paymentMethod==='cod'?'cod':'stripe';
+  if(paymentMethod==='stripe'&&!cardPayments)return fail(res,503,'Card checkout is unavailable. Select cash on delivery for eligible products.');
+  if(!session&&req.get('x-csrf-token'))return fail(res,401,'Your session expired. Sign in again.');
+  const guest=session?null:guestProof(req,res,true);
+  const hash=intentHash(input,email,paymentMethod,address);
   const client=await pool.connect();
   try{
     await client.query('begin');
-    const existing=await client.query('select id,status,payment_status,payment_session_id from orders where idempotency_key=$1 for update',[key]);
+    await client.query('select pg_advisory_xact_lock(hashtext($1))',['checkout:'+key]);
+    const existing=await client.query('select * from orders where idempotency_key=$1 for update',[key]);
     if(existing.rowCount){
-      await client.query('commit');const o=existing.rows[0];if(o.payment_session_id&&stripe&&o.payment_status==='unpaid'){const s=await stripe.checkout.sessions.retrieve(o.payment_session_id);return ok(res,{id:o.id,mode:'stripe',url:s.url});}return ok(res,{id:o.id,mode:paymentMethod,orderId:o.id});
+      await client.query('commit');
+      return replayCheckout(existing.rows[0],session,guest,hash,res);
     }
-    const calc=await calculateCheckout(input,client); const id=orderId();
+    const calc=await calculateCheckout(input,client);
+    if((isProd||input.quoteId!==undefined)&&input.quoteId!==priceQuote(calc,address).quoteId){
+      await client.query('rollback');
+      return fail(res,409,'Prices or delivery charges changed. Review the updated total.',{code:'QUOTE_CHANGED'});
+    }
+    const id=orderId();
     await supplierCheckout(client,calc.items,checkoutCountry,paymentMethod,env);
+    if(calc.items.some(i=>i.supplierSnapshot)&&!safeText(input.phone,50))throw new Error('A phone number is required for supplier delivery.');
     if(calc.coupon){const c=await client.query(`select * from coupons where code=$1 and active=true and (expires_at is null or expires_at>now()) for update`,[calc.coupon]);if(!c.rowCount)throw new Error('Invalid or expired coupon.');const row=c.rows[0];if(Number(row.max_uses||0)>0){const pending=await client.query(`select count(*)::int as n from coupon_redemptions where coupon_code=$1 and status='reserved'`,[calc.coupon]);if(Number(row.uses_count)+Number(pending.rows[0].n)>=Number(row.max_uses))throw new Error('That coupon was just used up. Please try another code.');}}
     for(const item of calc.items){
       if(item.variantId){const r=await client.query('update product_variants set stock=stock-$1,updated_at=now() where id=$2 and stock>=$1 returning stock',[item.qty,item.variantId]);if(!r.rowCount)throw new Error('Inventory changed. Please review your cart.');}
@@ -626,7 +740,10 @@ app.post('/api/checkout',checkoutLimiter,async(req,res)=>{
       await client.query('insert into inventory_movements(product_id,variant_id,change_qty,reason,order_id,created_by) values($1,$2,$3,$4,$5,$6)',[item.productId,item.variantId,-item.qty,'reserve',id,session?.uid||null]);
     }
     const status=paymentMethod==='cod'?'placed':'pending_payment';const pstatus=paymentMethod==='cod'?'cod':'unpaid';
-    await client.query(`insert into orders(id,user_id,customer_email,customer_name,phone,status,payment_status,payment_method,currency,subtotal,discount,shipping,tax,total,delivery,shipping_address,idempotency_key,reservation_expires_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,[id,session?.uid||null,email,safeText(input.customerName||address.fullName,100),safeText(input.phone,50),status,pstatus,paymentMethod,CURRENCY,calc.subtotal,calc.discount,calc.shipping,calc.tax,calc.total,calc.delivery,{fullName:safeText(address.fullName,100),line1:safeText(address.line1,200),line2:safeText(address.line2,200),city:safeText(address.city,100),state:safeText(address.state,100),postalCode:safeText(address.postalCode,30),country:safeText(address.country,80)},key,paymentMethod==='stripe'?new Date(Date.now()+35*60_000):null]);
+    await client.query(`insert into orders(id,user_id,customer_email,customer_name,phone,status,payment_status,payment_method,currency,subtotal,discount,shipping,tax,total,delivery,shipping_address,idempotency_key,reservation_expires_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,[id,session?.uid||null,email,safeText(input.customerName||address.fullName,100),safeText(input.phone,50),status,pstatus,paymentMethod,CURRENCY,calc.subtotal,calc.discount,calc.shipping,calc.tax,calc.total,calc.delivery,{fullName:safeText(address.fullName,100),line1:safeText(address.line1,200),line2:safeText(address.line2,200),city:safeText(address.city,100),state:safeText(address.state,100),postalCode:safeText(address.postalCode,30),country:checkoutCountry},key,paymentMethod==='stripe'?new Date(Date.now()+35*60_000):null]);
+    await client.query(`update orders set checkout_hash=$1,guest_token_hash=$2,
+      guest_expires_at=case when $2::text is not null then now()+($3::int * interval '1 day') end
+      where id=$4`,[hash,guest,SESSION_DAYS,id]);
     for(const item of calc.items)await client.query('insert into order_items(order_id,product_id,variant_id,title,image,qty,unit_price,options,supplier_snapshot) values($1,$2,$3,$4,$5,$6,$7,$8,$9)',[id,item.productId,item.variantId,item.title,item.image,item.qty,item.unitPrice,item.options,item.supplierSnapshot?JSON.stringify(item.supplierSnapshot):null]);
     const sellerTotals=new Map();
     for(const item of calc.items){
@@ -656,7 +773,12 @@ app.post('/api/checkout',checkoutLimiter,async(req,res)=>{
       await client.query(`insert into order_status_history(order_id,from_status,to_status,note) values($1,null,'pending_payment','Stripe checkout created')`,[id]);
       await client.query('commit');return ok(res,{id,mode:'stripe',url:checkout.url});
     }
-    await client.query(`insert into order_status_history(order_id,from_status,to_status,note) values($1,null,'placed','Cash on delivery order placed')`,[id]);await client.query('update orders set inventory_released=false where id=$1',[id]);await client.query('commit');if(session?.uid)await awardLoyalty(session.uid,Math.floor(Number(calc.total)*LOYALTY_POINTS_PER_CURRENCY),'Purchase',id);if(session?.uid)await notify(session.uid,'order','Order placed',`Your order ${id} has been placed.`,'/orders.html');await queueMail(email,`NovaCart order ${id}`,`<h2>Order received</h2><p>Your cash-on-delivery order <b>${id}</b> has been placed.</p>`,`NovaCart order ${id} has been placed.`);return ok(res,{mode:'cod',orderId:id});
+    await client.query(`insert into order_status_history(order_id,from_status,to_status,note) values($1,null,'placed','Cash on delivery order placed')`,[id]);
+    if(session)await client.query(`insert into notifications(id,user_id,type,title,body,link) values($1,$2,'order','Order placed',$3,'/orders.html')`,[newId(),session.uid,`Your order ${id} has been placed.`]);
+    if(mailer)await client.query(`insert into email_outbox(to_email,subject,html,text_body) values($1,$2,$3,$4)`,
+      [email,`NovaCart order ${id}`,`<p>Your cash-on-delivery order <b>${id}</b> has been placed.</p><p><a href="${escapeHtml(BASE)}/orders.html?order=${encodeURIComponent(id)}">View on your checkout browser</a></p>`,`NovaCart order ${id} has been placed.`]);
+    await client.query('commit');
+    return ok(res,{mode:'cod',orderId:id});
   }catch(e){await client.query('rollback').catch(()=>{});return fail(res,400,e.message||'Checkout failed.');}finally{client.release();}
 });
 
@@ -664,18 +786,66 @@ app.post('/api/products/:id/reviews',auth,async(req,res)=>{if(!csrfOk(req))retur
 
 
 
-app.get('/api/orders/:id/shipment',auth,async(req,res)=>{
+app.get('/api/orders/:id/shipment',orderReader,async(req,res)=>{
   const id=safeText(req.params.id,120);
-  const r=await pool.query('select id,status,payment_status,tracking_number,courier,updated_at from orders where id=$1 and user_id=$2',[id,req.session.uid]);
+  const r=await pool.query(`select id,status,payment_status,payment_method,tracking_number,courier,updated_at from orders o where ${ownerPredicate} and id=$3`,[req.reader.uid,req.reader.guest,id]);
   if(!r.rowCount)return fail(res,404,'Order not found.');
   const fulfillment=(await customerShipments(pool,r.rows,BUSINESS_NAME)).get(id);
   const{rows}=await pool.query('select status,location,note,occurred_at from shipment_events where order_id=$1 order by occurred_at desc',[id]);
   res.set('Cache-Control','private, no-store');
-  return ok(res,{order:r.rows[0],...fulfillment,events:rows});
+  return ok(res,{order:{...r.rows[0],guest:Boolean(req.reader.guest)},...fulfillment,canCancel:!req.reader.guest&&fulfillment.canCancel,events:rows});
 });
-app.get('/api/orders/:id/invoice',auth,async(req,res)=>{const id=safeText(req.params.id,120);const safeFilename=id.replace(/[^A-Za-z0-9_-]/g,'_').slice(0,80);const r=await pool.query('select * from orders where id=$1 and user_id=$2',[id,req.session.uid]);if(!r.rowCount)return fail(res,404,'Order not found.');const o=r.rows[0];const items=await pool.query('select title,qty,unit_price from order_items where order_id=$1 order by id',[id]);res.type('html').set('Content-Disposition',`inline; filename=\"${safeFilename}.html\"`).send(`<!doctype html><html><head><meta charset=\"utf-8\"><title>Invoice ${escapeHtml(id)}</title><style>body{font-family:Arial;max-width:800px;margin:40px auto;padding:0 20px;color:#222}table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #ddd;text-align:left}.total{font-size:22px;font-weight:700;text-align:right;margin-top:20px}</style></head><body><h1>${escapeHtml(BUSINESS_NAME)}</h1><h2>Invoice ${escapeHtml(id)}</h2><p>${escapeHtml(o.customer_name)} · ${escapeHtml(o.customer_email)}</p><p>${escapeHtml(o.shipping_address?.line1)}, ${escapeHtml(o.shipping_address?.city)}, ${escapeHtml(o.shipping_address?.country)}</p><table><thead><tr><th>Item</th><th>Qty</th><th>Unit</th></tr></thead><tbody>${items.rows.map(i=>`<tr><td>${escapeHtml(i.title)}</td><td>${i.qty}</td><td>${Number(i.unit_price).toFixed(2)} ${escapeHtml(o.currency)}</td></tr>`).join('')}</tbody></table><div class=\"total\">Total: ${Number(o.total).toFixed(2)} ${escapeHtml(o.currency)}</div></body></html>`);});
+app.get('/api/orders/:id/invoice',orderReader,async(req,res)=>{const id=safeText(req.params.id,120);const safeFilename=id.replace(/[^A-Za-z0-9_-]/g,'_').slice(0,80);const r=await pool.query(`select * from orders o where ${ownerPredicate} and id=$3`,[req.reader.uid,req.reader.guest,id]);if(!r.rowCount)return fail(res,404,'Order not found.');const o=r.rows[0];const items=await pool.query('select title,qty,unit_price from order_items where order_id=$1 order by id',[id]);res.type('html').set('Content-Disposition',`inline; filename=\"${safeFilename}.html\"`).send(`<!doctype html><html><head><meta charset=\"utf-8\"><title>Invoice ${escapeHtml(id)}</title><style>body{font-family:Arial;max-width:800px;margin:40px auto;padding:0 20px;color:#222}table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #ddd;text-align:left}.total{font-size:22px;font-weight:700;text-align:right;margin-top:20px}</style></head><body><h1>${escapeHtml(BUSINESS_NAME)}</h1><h2>Invoice ${escapeHtml(id)}</h2><p>${escapeHtml(o.customer_name)} · ${escapeHtml(o.customer_email)}</p><p>${escapeHtml(o.shipping_address?.line1)}, ${escapeHtml(o.shipping_address?.city)}, ${escapeHtml(o.shipping_address?.country)}</p><table><thead><tr><th>Item</th><th>Qty</th><th>Unit</th></tr></thead><tbody>${items.rows.map(i=>`<tr><td>${escapeHtml(i.title)}</td><td>${i.qty}</td><td>${Number(i.unit_price).toFixed(2)} ${escapeHtml(o.currency)}</td></tr>`).join('')}</tbody></table><div class=\"total\">Total: ${Number(o.total).toFixed(2)} ${escapeHtml(o.currency)}</div></body></html>`);});
 
-app.post('/api/orders/:id/cancel',auth,async(req,res)=>{if(!csrfOk(req))return fail(res,403,'Invalid CSRF token.');const id=safeText(req.params.id,120);const client=await pool.connect();try{await client.query('begin');const r=await client.query(`select * from orders where id=$1 and user_id=$2 for update`,[id,req.session.uid]);if(!r.rowCount){await client.query('rollback');return fail(res,404,'Order not found.');}const o=r.rows[0];if(!['pending_payment','placed','paid','processing'].includes(o.status)){await client.query('rollback');return fail(res,409,'This order cannot be cancelled now.');}const dispatched=await client.query("select 1 from seller_orders where order_id=$1 and status in ('packed','shipped','delivered') limit 1",[id]);if(dispatched.rowCount){await client.query('rollback');return fail(res,409,'A shipment is already packed or dispatched. Please contact support.');}if(o.payment_status==='paid'&&o.payment_intent_id&&stripe){await client.query('rollback');return fail(res,409,'Paid orders require a refund/cancellation review. Please contact support.');}await transitionOrder(client,id,'cancelled',req.session.uid,'Customer requested cancellation');await releaseInventory(client,id,req.session.uid);await client.query("update orders set payment_status=case when payment_status in ('unpaid','cod') then 'cancelled' else payment_status end where id=$1",[id]);await client.query('commit');await audit(req.session.uid,'order_cancel','order',id);await queueMail(o.customer_email,`NovaCart order ${id} cancelled`,`<p>Your order <b>${id}</b> has been cancelled.</p>`,`Order ${id} cancelled.`);return ok(res,{ok:true});}catch(e){await client.query('rollback').catch(()=>{});return fail(res,400,e.message||'Unable to cancel order.');}finally{client.release();}});
+async function cancelOrder(req,res,admin=false) {
+  if(!csrfOk(req))return fail(res,403,'Invalid CSRF token.');
+  const id=safeText(req.params.id,120);
+  const c=await pool.connect();
+  const reject=async(status,message)=>{await c.query('rollback');return fail(res,status,message);};
+  try {
+    await c.query('begin');
+    const o=(await c.query(admin?'select * from orders where id=$1 for update':
+      'select * from orders where id=$1 and user_id=$2 for update',admin?[id]:[id,req.session.uid])).rows[0];
+    if(!o)return await reject(404,'Order not found.');
+    if(o.status==='cancelled'&&o.payment_status==='cancelled'){
+      await c.query('commit');return ok(res,{ok:true,duplicate:true});
+    }
+    const card=o.payment_method==='stripe'&&o.status==='pending_payment'&&o.payment_status==='unpaid';
+    const cod=o.payment_method==='cod'&&o.payment_status==='cod'&&['placed','processing'].includes(o.status);
+    if(!card&&!cod)return await reject(409,'This order cannot be cancelled. Paid orders require a refund review.');
+    const packed=await c.query("select 1 from seller_orders where order_id=$1 and status in ('packed','shipped','delivered') limit 1 for update",[id]);
+    if(packed.rowCount)return await reject(409,'A shipment is already packed or dispatched. Please contact support.');
+    if(card){
+      let ps;
+      try {ps=await closeStripeCheckout(o);}
+      catch{return await reject(503,'Cannot verify payment yet. Your order is unchanged. Please retry later.');}
+      if(ps.payment_status==='paid'){
+        await applyStripePayment(c,ps);
+        await c.query('commit');
+        return fail(res,409,'Payment received. Please request a refund instead.');
+      }
+      if(ps.status!=='expired'||ps.payment_status!=='unpaid')
+        return await reject(409,'Payment is still being processed. Please check your order again shortly.');
+    }
+    const note=admin?safeText(req.body?.note,500)||'Admin cancellation':'Customer requested cancellation';
+    await transitionOrder(c,id,'cancelled',req.session.uid,note);
+    await releaseInventory(c,id,req.session.uid);
+    await releaseCoupon(c,id,cod);
+    await adjustLoyalty(c,o,true);
+    await c.query("update orders set payment_status='cancelled',reservation_expires_at=null where id=$1",[id]);
+    await c.query("update seller_orders set status='cancelled',updated_at=now() where order_id=$1",[id]);
+    await c.query("insert into audit_logs(actor_user_id,action,entity_type,entity_id,details) values($1,'order_cancel','order',$2,$3)",[req.session.uid,id,{from:o.status,admin}]);
+    if(mailer)await c.query('insert into email_outbox(to_email,subject,html,text_body) values($1,$2,$3,$4)',
+      [o.customer_email,'NovaCart order '+id+' cancelled','<p>Order '+escapeHtml(id)+' cancelled.</p>','Order '+id+' cancelled.']);
+    await c.query('commit');
+    return ok(res,{ok:true,...(admin?{order:{id,status:'cancelled',payment_status:'cancelled'}}:{})});
+  } catch(error) {
+    await c.query('rollback').catch(()=>{});
+    return fail(res,409,'Cancellation could not be confirmed. Check the order status before retrying.');
+  } finally {c.release();}
+}
+app.post('/api/orders/:id/cancel',auth,(req,res)=>cancelOrder(req,res));
+
 app.post('/api/orders/:id/return-request',auth,async(req,res)=>{if(!csrfOk(req))return fail(res,403,'Invalid CSRF token.');const id=safeText(req.params.id,120);const reason=safeText(req.body?.reason,200);const note=safeText(req.body?.note,1000);const r=await pool.query(`select id,status,created_at,customer_email from orders where id=$1 and user_id=$2`,[id,req.session.uid]);if(!r.rowCount)return fail(res,404,'Order not found.');const o=r.rows[0];if(o.status!=='delivered')return fail(res,400,'Returns can be requested after delivery.');const delivered=await pool.query(`select created_at from order_status_history where order_id=$1 and to_status='delivered' order by created_at desc limit 1`,[id]);const deliveredAt=delivered.rows[0]?.created_at||o.created_at;if(Date.now()-new Date(deliveredAt).getTime()>ORDER_RETURN_WINDOW_DAYS*86400000)return fail(res,400,'The return window has expired.');if(!reason)return fail(res,400,'Return reason is required.');try{const rr=await pool.query(`insert into returns_requests(id,order_id,user_id,reason,note) values($1,$2,$3,$4,$5) returning *`,[newId(),id,req.session.uid,reason,note]);await audit(req.session.uid,'return_request_create','order',id,{reason});await queueMail(o.customer_email,`NovaCart return request ${id}`,`<p>We received your return request for <b>${id}</b>.</p>`,`Return request received for order ${id}.`);return res.status(201).json({ok:true,request:rr.rows[0]});}catch{return fail(res,409,'A return request is already active for this order.');}});
 app.get('/api/returns',auth,async(req,res)=>{const{rows}=await pool.query(`select * from returns_requests where user_id=$1 order by created_at desc`,[req.session.uid]);return ok(res,{returns:rows});});
 
@@ -697,11 +867,11 @@ async function sellerOnly(req,res,next){
   });
 }
 async function notify(userId,type,title,body,link=''){if(!userId)return;await pool.query('insert into notifications(id,user_id,type,title,body,link) values($1,$2,$3,$4,$5,$6)',[newId(),userId,safeText(type,40),safeText(title,160),safeText(body,1000),safeText(link,300)]).catch(()=>{});}
-async function awardLoyalty(userId,points,reason,orderIdValue=null){if(!userId||!Number.isInteger(points)||points===0)return;const c=await pool.connect();try{await c.query('begin');await c.query('insert into loyalty_ledger(user_id,points,reason,order_id) values($1,$2,$3,$4)',[userId,points,safeText(reason,200),orderIdValue]);await c.query('update users set loyalty_points=greatest(0,loyalty_points+$1) where id=$2',[points,userId]);await c.query('commit');}catch{await c.query('rollback').catch(()=>{});}finally{c.release();}}
+
 function fraudScore({email,ip,total,itemsCount}){let score=0;if(Number(total)>1000)score+=20;if(Number(itemsCount)>20)score+=15;if(!emailOk(email))score+=30;if(String(ip||'').startsWith('127.'))score+=0;return score;}
 
 
-registerPayouts({app,pool,sellerOnly,adminOnly,csrfOk,fail,ok,audit,currency:CURRENCY});
+registerPayouts({app,pool,sellerOnly,adminOnly,csrfOk,fail,ok,audit,currency:CURRENCY,loyaltyRate:LOYALTY_POINTS_PER_CURRENCY});
 
 // Marketplace APIs
 app.get('/api/sellers/:slug', async(req,res)=>{const slug=safeText(req.params.slug,120);const r=await pool.query(`select s.*,u.name as owner_name from sellers s join users u on u.id=s.user_id where s.slug=$1 and s.status='approved'`,[slug]);if(!r.rowCount)return fail(res,404,'Seller not found.');const products=await pool.query(`select id,slug,title,price,old_price,rating,reviews,image,stock,currency from products where seller_id=$1 and active=true order by created_at desc limit 200`,[r.rows[0].user_id]);return ok(res,{seller:r.rows[0],products:products.rows.map(p=>({...p,price:Number(p.price),oldPrice:p.old_price==null?undefined:Number(p.old_price),rating:Number(p.rating)}))});});
@@ -829,7 +999,10 @@ app.delete('/api/admin/products/:id',adminOnly,async(req,res)=>{if(!csrfOk(req))
 app.post('/api/admin/products/:id/variants',adminOnly,async(req,res)=>{if(!csrfOk(req))return fail(res,403,'Invalid CSRF token.');const p=req.body||{};const id=safeText(p.id,100)||`v-${crypto.randomBytes(5).toString('hex')}`;const productId=safeText(req.params.id,80);const exists=await pool.query('select id from products where id=$1',[productId]);if(!exists.rowCount)return fail(res,404,'Product not found.');const sku=safeText(p.sku,100);const title=safeText(p.title,120);const price=Number(p.price);if(!sku||!title||!Number.isFinite(price)||price<0)return fail(res,400,'Variant SKU, title and valid price are required.');try{const r=await pool.query(`insert into product_variants(id,product_id,sku,title,price,old_price,stock,options,image,barcode,weight_grams,dimensions) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning *`,[id,productId,sku,title,price,p.oldPrice==null?null:Number(p.oldPrice),toPositiveInt(p.stock),p.options&&typeof p.options==='object'?p.options:{},safeText(p.image,2000),safeText(p.barcode,80),toPositiveInt(p.weightGrams),p.dimensions&&typeof p.dimensions==='object'?p.dimensions:{}]);await audit(req.session.uid,'variant_create','product_variant',id,{productId});return res.status(201).json({variant:r.rows[0]});}catch(e){return fail(res,409,'Could not create variant.');}});
 app.patch('/api/admin/products/:id/variants/:variantId',adminOnly,async(req,res)=>{if(!csrfOk(req))return fail(res,403,'Invalid CSRF token.');const v=req.body||{};const sets=[];const params=[];const add=(col,val)=>{sets.push(`${col}=$${params.length+1}`);params.push(val);};for(const[k]of Object.entries(v)){if(!['sku','title','price','oldPrice','stock','options','image','barcode','weightGrams','dimensions','active'].includes(k))continue;let val=v[k],col=k==='oldPrice'?'old_price':k;if(['sku','title','barcode','image'].includes(k)){if(typeof val!=='string')return fail(res,400,`${k} must be text.`);val=safeText(val,2000);if(k==='image'&&val&&!urlOk(val))return fail(res,400,'Variant image URL must use http(s).');}else if(['price','oldPrice'].includes(k)){if(val==='')val=null;else val=Number(val);if(val!==null&&(!Number.isFinite(val)||val<0))return fail(res,400,`Invalid ${k}.`);}else if(['stock','weightGrams'].includes(k)){if(!Number.isInteger(Number(val))||Number(val)<0)return fail(res,400,`Invalid ${k}.`);val=Number(val);}else if(k==='active'){if(typeof val!=='boolean')return fail(res,400,'active must be boolean.');}else if(['options','dimensions'].includes(k)){if(!val||typeof val!=='object'||Array.isArray(val))return fail(res,400,`${k} must be an object.`);}add(col,val);}if(!sets.length)return fail(res,400,'No variant fields to update.');params.push(safeText(req.params.variantId,120),safeText(req.params.id,80));try{const r=await pool.query(`update product_variants set ${sets.join(',')},updated_at=now() where id=$${params.length-1} and product_id=$${params.length} returning *`,params);if(!r.rowCount)return fail(res,404,'Variant not found.');await audit(req.session.uid,'variant_update','product_variant',safeText(req.params.variantId,120),{fields:Object.keys(v)});return ok(res,{variant:r.rows[0]});}catch(e){return fail(res,e.code==='23505'?409:400,e.code==='23505'?'Variant SKU already exists.':'Could not update variant.');}});
 
-app.patch('/api/admin/orders/:id',adminOnly,async(req,res)=>{if(!csrfOk(req))return fail(res,403,'Invalid CSRF token.');const id=safeText(req.params.id,120);const status=safeText(req.body?.status,40).toLowerCase();const tracking=safeText(req.body?.trackingNumber,120);const courier=safeText(req.body?.courier,120);const note=safeText(req.body?.note,500);if(status==='refunded')return fail(res,400,'Use the refund action to refund a payment.');const client=await pool.connect();try{await client.query('begin');const current=await client.query('select * from orders where id=$1 for update',[id]);if(!current.rowCount){await client.query('rollback');return fail(res,404,'Order not found.');}const old=current.rows[0].status;if(status==='cancelled'&&['paid','processing','packed','shipped','delivered'].includes(old)&&current.rows[0].payment_status==='paid'){await client.query('rollback');return fail(res,409,'Paid orders must be refunded before cancellation.');}await transitionOrder(client,id,status,req.session.uid,note);if(tracking||courier)await client.query('update orders set tracking_number=$1,courier=$2,updated_at=now() where id=$3',[tracking,courier,id]);if(status==='cancelled'){await releaseInventory(client,id,req.session.uid);if(current.rows[0].payment_status==='cod')await releaseCoupon(client,id,true);else await releaseCoupon(client,id);}await client.query('commit');const o=await getOrderById(id);await audit(req.session.uid,'order_status_update','order',id,{from:old,to:status,tracking,courier});await queueMail(o.customer_email,`NovaCart order ${id} updated`,`<p>Your order status is now <b>${escapeHtml(status)}</b>.</p>${tracking?`<p>Tracking: <b>${escapeHtml(tracking)}</b>${courier?` via ${escapeHtml(courier)}`:''}.</p>`:''}`,`Order ${id} status: ${status}.`);return ok(res,{ok:true,order:o});}catch(e){await client.query('rollback').catch(()=>{});return fail(res,400,e.message||'Could not update order.');}finally{client.release();}});
+app.patch('/api/admin/orders/:id',adminOnly,async(req,res)=>{if(!csrfOk(req))return fail(res,403,'Invalid CSRF token.');const id=safeText(req.params.id,120);const status=safeText(req.body?.status,40).toLowerCase();const tracking=safeText(req.body?.trackingNumber,120);const courier=safeText(req.body?.courier,120);const note=safeText(req.body?.note,500);if(status==='cancelled')return cancelOrder(req,res,true);
+if(!['processing','packed','shipped','delivered'].includes(status))return fail(res,400,'Use a fulfilment status or the payment and refund actions.');
+const client=await pool.connect();try{await client.query('begin');const current=await client.query('select * from orders where id=$1 for update',[id]);if(!current.rowCount){await client.query('rollback');return fail(res,404,'Order not found.');}const old=current.rows[0].status;if(!['paid','cod','partially_refunded'].includes(current.rows[0].payment_status)||current.rows[0].inventory_released){await client.query('rollback');return fail(res,409,'This order cannot be fulfilled.');}
+await transitionOrder(client,id,status,req.session.uid,note);if(tracking||courier)await client.query('update orders set tracking_number=$1,courier=$2,updated_at=now() where id=$3',[tracking,courier,id]);await client.query('commit');const o=await getOrderById(id);await audit(req.session.uid,'order_status_update','order',id,{from:old,to:status,tracking,courier});await queueMail(o.customer_email,`NovaCart order ${id} updated`,`<p>Your order status is now <b>${escapeHtml(status)}</b>.</p>${tracking?`<p>Tracking: <b>${escapeHtml(tracking)}</b>${courier?` via ${escapeHtml(courier)}`:''}.</p>`:''}`,`Order ${id} status: ${status}.`);return ok(res,{ok:true,order:o});}catch(e){await client.query('rollback').catch(()=>{});return fail(res,400,e.message||'Could not update order.');}finally{client.release();}});
 app.get('/api/admin/orders/:id/refunds',adminOnly,async(req,res)=>{const id=safeText(req.params.id,120);const{rows}=await pool.query('select * from refunds where order_id=$1 order by created_at desc',[id]);return ok(res,{refunds:rows});});
 
 app.get('/api/admin/customers',adminOnly,async(req,res)=>{const{rows}=await pool.query(`select u.id,u.name,u.email,u.phone,u.email_verified,u.created_at,u.last_login_at,count(o.id)::int as orders,coalesce(sum(case when o.status not in ('cancelled','payment_failed','payment_expired','refunded') and upper(trim(o.currency))=$1 then o.total else 0 end),0)::numeric as lifetime_value from users u left join orders o on o.user_id=u.id where u.is_admin=false group by u.id order by u.created_at desc limit 1000`,[CURRENCY.toUpperCase()]);return ok(res,{customers:rows.map(c=>({...c,currency:CURRENCY.toUpperCase(),lifetimeValue:Number(c.lifetime_value)}))});});
@@ -891,18 +1064,18 @@ const supplierOperations=registerSuppliers({app,pool,env,adminOnly,csrfOk,audit,
 registerOAuth({app,pool,env,BASE,auth,authLimiter,csrfOk,getSession,createSession,audit,fetcher:deps.providerFetch||fetch});
 registerVisualSearch({app,pool,env,getSession,csrfOk,fetcher:deps.providerFetch||fetch});
 
-const staticFiles = new Set(["orders.js","forma-ui.css","assets/forma-campaign.png","launch.html","launch.js","oauth-ui.js","visual-search.js","integrations.html","integrations.js","integrations.css","assets/hero-living.jpg", "assets/instrument-serif-400-normal.ttf", "assets/category-lifestyle.jpg", "assets/dm-sans-500-normal.ttf", "assets/collection-home.jpg", "assets/dm-sans-400-normal.ttf", "assets/dm-sans-700-normal.ttf", "assets/dm-sans-600-normal.ttf", "assets/category-tech.jpg", "assets/instrument-serif-400-italic.ttf", "assets/category-home.jpg", "assets/LICENSE-dmsans.txt", "assets/category-beauty.jpg", "assets/collection-tech.jpg", "assets/LICENSE-instrumentserif.txt", "assets/fonts.css", "index.html", "styles.css", "app.js", "config.js", "favicon.svg", "admin.html", "admin.js", "admin-ultra.css", "admin-ultra.js", "ultra-ui.css", "ultra-ui.js", "login.html", "auth.css", "auth.js", "account.html", "orders.html", "product.html", "product.js", "seller.html", "seller.js", "seller-catalog.js", "workspace-money.js", "reset-password.html", "verify-email.html", "shipping-returns.html", "privacy.html", "terms.html", "contact.html", "support.html", "support.js", "motion.css", "motion.js", "signature-ui.css", "signature-ui.js", "assets/image-unavailable.svg", "assets/demo-headphones.jpg", "assets/demo-bottle.jpg", "assets/demo-fragrance.jpg", "assets/demo-bag.jpg", "assets/demo-sneakers.jpg", "assets/demo-lamp.jpg"]);
+const staticFiles = new Set(["checkout-state.js","orders.js","forma-ui.css","assets/forma-campaign.png","launch.html","launch.js","oauth-ui.js","visual-search.js","integrations.html","integrations.js","integrations.css","assets/hero-living.jpg", "assets/instrument-serif-400-normal.ttf", "assets/category-lifestyle.jpg", "assets/dm-sans-500-normal.ttf", "assets/collection-home.jpg", "assets/dm-sans-400-normal.ttf", "assets/dm-sans-700-normal.ttf", "assets/dm-sans-600-normal.ttf", "assets/category-tech.jpg", "assets/instrument-serif-400-italic.ttf", "assets/category-home.jpg", "assets/LICENSE-dmsans.txt", "assets/category-beauty.jpg", "assets/collection-tech.jpg", "assets/LICENSE-instrumentserif.txt", "assets/fonts.css", "index.html", "styles.css", "app.js", "config.js", "favicon.svg", "admin.html", "admin.js", "admin-ultra.css", "admin-ultra.js", "ultra-ui.css", "ultra-ui.js", "login.html", "auth.css", "auth.js", "account.html", "orders.html", "product.html", "product.js", "seller.html", "seller.js", "seller-catalog.js", "workspace-money.js", "reset-password.html", "verify-email.html", "shipping-returns.html", "privacy.html", "terms.html", "contact.html", "support.html", "support.js", "motion.css", "motion.js", "signature-ui.css", "signature-ui.js", "assets/image-unavailable.svg", "assets/demo-headphones.jpg", "assets/demo-bottle.jpg", "assets/demo-fragrance.jpg", "assets/demo-bag.jpg", "assets/demo-sneakers.jpg", "assets/demo-lamp.jpg"]);
 app.use((req,res,next)=>{if(req.method!=='GET')return next();const file=req.path==='/'?'index.html':req.path.slice(1);if(!staticFiles.has(file))return res.status(404).json({error:'Not found'});if(['launch.html','admin.html','integrations.html','account.html','orders.html','reset-password.html','verify-email.html'].includes(file))res.set('X-Robots-Tag','noindex,nofollow,noarchive');return res.sendFile(path.join(__dirname,file));});
 app.use((err,req,res,_next)=>{console.error(`[${req.requestId}]`,err.message);if(err.type==='entity.too.large')return fail(res,413,'Request is too large.');if(err.type==='entity.parse.failed')return fail(res,400,'Invalid JSON.');return res.status(500).json({error:isProd?'Internal server error.':err.message});});
 
 let server,emailTimer,maintenanceTimer,supplierTimer;
 async function start(){
-  await pool.query('select 1');await ensureAdmin();if(!isProd||String(env.SEED_DEMO_PRODUCTS||'false')==='true')await seedIfEmpty();
+  await pool.query('select 1');await configureAdmin(pool,env,String(env.SYNC_ADMIN_FROM_ENV).toLowerCase()==='true');if(!isProd||String(env.SEED_DEMO_PRODUCTS||'false')==='true')await seedIfEmpty();
   if(mailer){await mailer.verify();emailTimer=setInterval(()=>processEmailOutbox().catch(console.error),30000);}
   if(supplierOperations.automation.enabled){supplierTimer=setInterval(()=>supplierOperations.runSync().catch(()=>console.error('Supplier sync cycle failed')),60000);supplierOperations.runSync().catch(()=>console.error('Supplier sync cycle failed'));}
   maintenanceTimer=setInterval(()=>reconcileExpiredReservations().catch(console.error),60000);
   server=await new Promise((resolve,reject)=>{const listener=app.listen(PORT,()=>resolve(listener));listener.once('error',reject);});
-  console.log(`NovaCart v21.9 running at ${BASE}`);return server;
+  console.log(`NovaCart v22.0 running at ${BASE}`);return server;
 }
 async function close(){clearInterval(emailTimer);clearInterval(maintenanceTimer);clearInterval(supplierTimer);if(server)await new Promise(resolve=>server.close(resolve));mailer?.close?.();await pool.end();}
 return {app,pool,stripe,start,close,runSupplierSync:supplierOperations.runSync,reconcileExpiredReservations,processEmailOutbox};

@@ -32,7 +32,7 @@ export async function createPreview(options={}){
  return {...f,items};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
- const f=await createPreview({env:{CURRENCY:process.env.CURRENCY||'USD'}});
+ const f=await createPreview({env:{CURRENCY:process.env.CURRENCY||'USD',CHECKOUT_MODE:'cod_only'}});
  console.log('\nNOVACART FORMA — LOCAL DESIGN PREVIEW\n'+f.base+'\n\nSample products and temporary data. No real charges or emails.\nCustomer: buyer@local.test\nSeller: alpha@local.test\nAdmin: orphan@local.test (Admin tab)\nPassword for preview accounts: '+f.password+'\n\nUse cash on delivery for a sample checkout. Card payments are simulated by the test fixture.\nPress Ctrl+C to close. Data resets when restarted.\n');
  for(const signal of ['SIGINT','SIGTERM'])process.once(signal,async()=>{await f.close();process.exit(0);});
 }

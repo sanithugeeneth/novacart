@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import {settleLoyalty} from './loyalty.js';
 import {lockSellerLedger,reconcileRefunds,refundBalance,reserveRefundOffsets,payoutAudit} from './payout-refunds.js';
 
 import {cents,payable} from './payout-math.js';
@@ -16,20 +17,52 @@ async function eligible(c,order,sellerId,currency){
 }
 function summary(p,duplicate=false){return {ok:true,payoutId:p.id,status:p.status,currency:String(p.currency).trim(),gross:Number(p.gross_amount),commission:Number(p.commission_amount),refundDeduction:Number(p.refund_amount),net:Number(p.net_amount),duplicate};}
 
-export function registerPayouts({app,pool,sellerOnly,adminOnly,csrfOk,fail,ok,audit,currency}){
-  async function checkSnapshot(c,p){
+export function registerPayouts({app,pool,sellerOnly,adminOnly,csrfOk,fail,ok,audit,currency,loyaltyRate=1}){
+  async function checkSnapshot(c,p,{reviewRefunds=false}={}){
     const items=(await c.query('select * from seller_payout_items where payout_id=$1 order by order_id',[p.id])).rows;
     if(!items.length)throw reject('This payout has no verified order allocations.');
+    const excluded=[];
     let net=0,gross=0,commission=0;
     for(const item of items){
       const order=(await c.query('select * from orders where id=$1 for update',[item.order_id])).rows[0];
-      if(!order||!await eligible(c,order,p.seller_id,p.currency))throw reject('Payment, refund or return status changed. Reconcile this payout before recording a transfer.');
+      if(!order||!await eligible(c,order,p.seller_id,p.currency)){
+        // Only an explicit admin review may remove confirmed refunds. A pending
+        // refund, open return, or unexplained discrepancy still blocks transfer.
+        if(!reviewRefunds||!order?.paid_at||!['refunded','partially_refunded'].includes(order.payment_status)
+          ||String(order.currency).trim().toUpperCase()!==String(p.currency).trim().toUpperCase()){
+          throw reject('Payment, refund or return status changed. Reconcile this payout before recording a transfer.');
+        }
+        excluded.push({...item,payment_status:order.payment_status});
+      }
       const now=await payable(c,order,p.seller_id);
       if(now.gross!==cents(item.gross_amount)||now.commission!==cents(item.commission_amount)||now.net!==cents(item.net_amount))throw reject('Payout amounts changed and need reconciliation.');
       net+=now.net;gross+=now.gross;commission+=now.commission;
     }
     const offsets=(await c.query('select coalesce(sum(amount),0) as amount from seller_payout_refund_offsets where payout_id=$1',[p.id])).rows[0];
     if(net!==cents(p.net_amount)+cents(p.refund_amount)||gross!==cents(p.gross_amount)||commission!==cents(p.commission_amount)||cents(offsets.amount)!==cents(p.refund_amount))throw reject('Payout totals do not match the order allocations.');
+    if(excluded.length===items.length)throw reject('All allocated orders have refunds. No verified earnings remain for transfer.');
+    return excluded;
+  }
+  async function rebuildUnpaidPayout(c,p,excluded,actor){
+    // The seller and all related orders are locked. Keep every valid allocation
+    // in place; its unique seller/order key prevents reuse in another period.
+    const removed=await c.query('delete from seller_payout_items where payout_id=$1 and seller_id=$2 and order_id=any($3::text[])',
+      [p.id,p.seller_id,excluded.map(item=>item.order_id)]);
+    if(removed.rowCount!==excluded.length)throw reject('Payout allocations changed during reconciliation.');
+    // Re-reserve against the smaller earnings in the same transaction. An
+    // excess refund deduction must carry forward, never make the transfer negative.
+    await c.query('delete from seller_payout_refund_offsets where payout_id=$1',[p.id]);
+    const updated=(await c.query(`update seller_payouts p set status='available',reconciliation_note='',
+      gross_amount=remaining.gross,commission_amount=remaining.commission,net_amount=remaining.net,refund_amount=0
+      from (select sum(gross_amount) gross,sum(commission_amount) commission,sum(net_amount) net
+        from seller_payout_items where payout_id=$1) remaining
+      where p.id=$1 and p.ledger_version=1 and p.status in ('available','pending','failed')
+        and p.paid_at is null and p.settled_at is null and p.transfer_reference='' and remaining.net>0
+      returning p.*`,[p.id])).rows[0];
+    if(!updated)throw reject('Only an untransferred payout with remaining earnings may be recalculated.');
+    const result=await reserveRefundOffsets(c,updated,actor);
+    await payoutAudit(c,actor,'payout_exclude_refunded_orders',p.id,{before:summary(p),excluded,after:summary(result)});
+    return result;
   }
   async function holdInvalidPayout(c,p,actor,reason){
     await c.query('delete from seller_payout_refund_offsets where payout_id=$1',[p.id]);
@@ -38,12 +71,15 @@ export function registerPayouts({app,pool,sellerOnly,adminOnly,csrfOk,fail,ok,au
     await payoutAudit(c,actor,'payout_refund_offsets_released',p.id,{released:Number(p.refund_amount),reason});
     return updated;
   }
-  async function refreshLedger(c,sellerId,ledgerCurrency,actor){
+  async function refreshLedger(c,sellerId,ledgerCurrency,actor,reviewingId=null){
     await reconcileRefunds(c,sellerId,ledgerCurrency,actor);
     // A later return/refund may invalidate earnings used by an unpaid payout.
     // Release its debt reservation so other valid earnings can still recover it.
     const reserved=(await c.query("select * from seller_payouts where seller_id=$1 and currency=$2 and ledger_version=1 and status not in ('paid','settled') and refund_amount>0 order by id",[sellerId,ledgerCurrency.toUpperCase()])).rows;
-    for(const p of reserved){try{await checkSnapshot(c,p);}catch(e){if(e.status!==409)throw e;await holdInvalidPayout(c,p,actor,e.message);}}
+    for(const p of reserved){
+      if(p.id===reviewingId)continue; // The admin review checks this snapshot and its original offsets below.
+      try{await checkSnapshot(c,p);}catch(e){if(e.status!==409)throw e;await holdInvalidPayout(c,p,actor,e.message);}
+    }
   }
   app.post('/api/seller/payouts/reconcile',sellerOnly,async(req,res)=>{
     if(!csrfOk(req))return fail(res,403,'Invalid CSRF token.');
@@ -63,16 +99,17 @@ export function registerPayouts({app,pool,sellerOnly,adminOnly,csrfOk,fail,ok,au
       if(!p)throw reject('Payout not found.',404);
       if(p.ledger_version!==1)throw reject('Historical payout totals require manual review.');
       await lockSellerLedger(c,p.seller_id);
-      await refreshLedger(c,p.seller_id,String(p.currency).trim(),req.session.uid);
+      await refreshLedger(c,p.seller_id,String(p.currency).trim(),req.session.uid,p.id);
       p=(await c.query('select * from seller_payouts where id=$1 for update',[p.id])).rows[0];
-      let needsReview=false;
+      let needsReview=false,excluded=[];
       if(!['paid','settled'].includes(p.status)){
-        try{await checkSnapshot(c,p);}catch(e){if(e.status!==409)throw e;p=await holdInvalidPayout(c,p,req.session.uid,e.message);needsReview=true;}
-        if(!needsReview){await c.query("update seller_payouts set reconciliation_note='' where id=$1",[p.id]);p.reconciliation_note='';p=await reserveRefundOffsets(c,p,req.session.uid);}
+        try{excluded=await checkSnapshot(c,p,{reviewRefunds:true});}catch(e){if(e.status!==409)throw e;p=await holdInvalidPayout(c,p,req.session.uid,e.message);needsReview=true;}
+        if(excluded.length)p=await rebuildUnpaidPayout(c,p,excluded,req.session.uid);
+        else if(!needsReview){await c.query("update seller_payouts set reconciliation_note='' where id=$1",[p.id]);p.reconciliation_note='';p=await reserveRefundOffsets(c,p,req.session.uid);}
       }
       const balance=await refundBalance(c,p.seller_id,String(p.currency).trim());
       await payoutAudit(c,req.session.uid,'payout_reconcile',p.id,{status:p.status,net:Number(p.net_amount),refundDeduction:Number(p.refund_amount),carryForward:balance.carryForward});
-      await c.query('commit');return ok(res,{...summary(p),balance,needsReview,note:p.reconciliation_note});
+      await c.query('commit');return ok(res,{...summary(p),balance,needsReview,note:p.reconciliation_note,excludedOrders:excluded.map(item=>item.order_id)});
     }catch(e){await c.query('rollback').catch(()=>{});return fail(res,e.status||400,e.message);}finally{c.release();}
   });
   app.post('/api/seller/payouts/generate',sellerOnly,async(req,res)=>{
@@ -157,6 +194,7 @@ export function registerPayouts({app,pool,sellerOnly,adminOnly,csrfOk,fail,ok,au
       if(order.payment_status==='paid'){await c.query('commit');return ok(res,{ok:true,duplicate:true});}
       if(order.status!=='delivered'||order.payment_status!=='cod')throw reject('Confirm collection only for a delivered, unpaid COD order.');
       await c.query("update orders set payment_status='paid',paid_at=now(),payment_reference=$2,updated_at=now() where id=$1",[order.id,reference]);
+      await settleLoyalty(c,order,loyaltyRate);
       await c.query('commit');await audit(req.session.uid,'cod_collection_confirmed','order',order.id,{reference});return ok(res,{ok:true});
     }catch(e){await c.query('rollback').catch(()=>{});return fail(res,e.status||400,e.message);}finally{c.release();}
   });

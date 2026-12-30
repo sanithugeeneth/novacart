@@ -49,3 +49,15 @@ test('production startup validates its injected configuration and does not creat
 test('SMTP transport enforces TLS and finite connection and delivery timeouts',()=>{
   const config=mailConfig({...values(),SMTP_PORT:'587'});assert.equal(config.requireTLS,true);assert.equal(config.secure,false);assert.equal(config.tls.minVersion,'TLSv1.2');assert.ok(config.socketTimeout<=20000);assert.equal(mailConfig({SMTP_PORT:'465'}).secure,true);
 });
+
+test('COD-only is explicit, keeps MFA and mail checks and refuses partial Stripe setup',()=>{
+  const env={...values(),STRIPE_SECRET_KEY:'',STRIPE_WEBHOOK_SECRET:''};
+  assert.equal(configurationReport(env).configurationPassed,false);
+  env.CHECKOUT_MODE='cod_only';
+  const report=configurationReport(env);
+  assert.equal(report.configurationPassed,true);
+  assert.equal(report.checks.find(c=>c.id==='stripe').state,'disabled');
+  for(const override of [{CHECKOUT_MODE:'typo'},{ADMIN_MFA_REQUIRED:'false'},{MAIL_FROM:''},{STRIPE_SECRET_KEY:'sk_test_fixture'}]){
+    assert.equal(configurationReport({...env,...override}).configurationPassed,false);
+  }
+});

@@ -1,3 +1,4 @@
+import {adjustLoyalty} from './loyalty.js';
 import crypto from 'node:crypto';
 
 export async function recordProviderRefund(client,order,refund,{requestId=null,actor=null,reason='Provider refund'}={}) {
@@ -71,6 +72,7 @@ export function registerRefunds({app,pool,stripe,adminOnly,csrfOk,fail,ok,audit,
         const sum=await c.query("select coalesce(sum(amount),0) as amount from refunds where order_id=$1 and status='succeeded'",[order.id]);
         const total=Math.round(Number(sum.rows[0].amount)*100),paid=Math.round(Number(latest.total)*100);
         const status=total>=paid?'refunded':total>0?'partially_refunded':'paid';
+        await adjustLoyalty(c,latest);
         if(status==='refunded'&&latest.status!=='refunded')await transitionOrder(c,order.id,'refunded',req.session.uid,'Full payment refunded');
         await c.query("update orders set payment_status=$2,refunded_at=case when $2='refunded' then coalesce(refunded_at,now()) else refunded_at end,updated_at=now() where id=$1",[order.id,status]);
         await c.query('commit');

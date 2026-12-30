@@ -696,3 +696,11 @@ alter table supplier_products add column if not exists next_sync_at timestamptz 
 alter table supplier_products add column if not exists sync_token uuid;
 alter table supplier_products add column if not exists sync_until timestamptz;
 alter table supplier_products add column if not exists sync_error text not null default '';
+
+-- Checkout identity is independent of price, so a committed retry can be
+-- recovered even after stock, prices or coupons have changed.
+alter table orders add column if not exists checkout_hash text;
+alter table orders add column if not exists guest_token_hash text;
+alter table orders add column if not exists guest_expires_at timestamptz;
+create index if not exists orders_guest_access_idx on orders(guest_token_hash,guest_expires_at) where user_id is null and guest_token_hash is not null;
+create index if not exists loyalty_order_idx on loyalty_ledger(order_id) where order_id is not null;

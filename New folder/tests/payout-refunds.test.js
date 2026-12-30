@@ -97,3 +97,67 @@ test('refunds of an unpaid payout release its reserved offsets for other eligibl
  const old=(await f.pool.query('select * from seller_payouts where id=$1',[p.data.payoutId])).rows[0];assert.equal(old.status,'failed');assert.equal(Number(old.refund_amount),0);assert.match(old.reconciliation_note,/changed/);assert.equal((await update(p.data.payoutId)).status,409);
  const review=await reconcile(p.data.payoutId);assert.equal(review.status,200);assert.equal(review.data.needsReview,true);assert.equal(review.data.balance.reserved,45);
 });
+
+test('admin review releases only the refunded order from a mixed unpaid payout and preserves the transfer audit',async()=>{
+ const refunded=await order(),kept=await order({gross:80,commission:8,discount:10,total:70});
+ const {payoutId,net}= (await gen()).data;
+ assert.equal(net,153);
+ const apiRefund=await f.api('/api/admin/orders/'+refunded+'/refund',{method:'POST',account:admin,headers:{'idempotency-key':crypto.randomUUID()},body:{reason:'Returned'}});
+ assert.equal(apiRefund.status,200,JSON.stringify(apiRefund.data));
+ assert.equal((await update(payoutId)).status,409);
+ assert.equal((await gen()).status,409);
+ const reviews=await Promise.all([reconcile(payoutId),reconcile(payoutId)]);
+ for(const r of reviews){
+   assert.equal(r.status,200,JSON.stringify(r.data));
+   assert.equal(r.data.needsReview,false);
+   assert.equal(r.data.status,'available');
+   assert.equal(r.data.gross,70);assert.equal(r.data.commission,7);assert.equal(r.data.net,63);
+ }
+ assert.deepEqual(reviews.flatMap(r=>r.data.excludedOrders),[refunded]);
+ const audit=await f.pool.query("select actor_user_id,details from audit_logs where action='payout_exclude_refunded_orders' and entity_id=$1",[payoutId]);
+ assert.equal(audit.rowCount,1);assert.equal(audit.rows[0].actor_user_id,admin.id);
+ const {before,excluded,after}=audit.rows[0].details;
+ assert.equal(before.net,153);assert.equal(after.net,63);assert.equal(excluded[0].order_id,refunded);
+ assert.deepEqual((await f.pool.query('select order_id from seller_payout_items where payout_id=$1',[payoutId])).rows,[{order_id:kept}]);
+ assert.equal((await gen()).data.payoutId,payoutId);
+ assert.equal((await update(payoutId)).status,200);
+ const wider=await f.api('/api/seller/payouts/generate',{method:'POST',account:f.accounts.alpha,body:{periodStart:'2026-01-01',periodEnd:'2026-01-31'}});
+ assert.equal(wider.status,409);
+ await refund(kept,70);
+ const paidReview=await reconcile(payoutId);
+ assert.equal(paidReview.data.status,'paid');assert.equal(paidReview.data.net,63);
+ assert.equal(paidReview.data.balance.totalDebits,63);
+ assert.deepEqual(paidReview.data.excludedOrders,[]);
+});
+
+test('rebuilding smaller unpaid earnings honors old refund offsets without double recovery',async()=>{
+ const past=await paid();await refund(past.id,100);
+ const current=await order({date:'2026-02-10'});
+ await order({date:'2026-02-11',gross:40,commission:4});
+ const p=(await gen('02')).data;assert.equal(p.refundDeduction,90);assert.equal(p.net,36);
+ await refund(current,25);
+ const r=await reconcile(p.payoutId);
+ assert.equal(r.status,200,JSON.stringify(r.data));assert.deepEqual(r.data.excludedOrders,[current]);
+ assert.equal(r.data.status,'settled');assert.equal(r.data.net,0);assert.equal(r.data.refundDeduction,36);
+ assert.equal(r.data.balance.recovered,36);assert.equal(r.data.balance.carryForward,54);
+ assert.equal((await update(p.payoutId)).status,409);
+ await order({date:'2026-03-10'});const next=(await gen('03')).data;
+ assert.equal(next.refundDeduction,54);assert.equal(next.net,36);
+ assert.equal((await update(next.payoutId)).status,200);assert.equal((await balance()).data.balance.recovered,90);
+});
+
+test('pending refunds keep their allocation; failed audit rolls back a later confirmed recalculation',async()=>{
+ const id=await order();await order();const {payoutId}=(await gen()).data;
+ const pending=await refund(id,100,'pending');
+ assert.equal((await reconcile(payoutId)).data.needsReview,true);
+ await f.pool.query("update refunds set status='failed' where id=$1",[pending]);
+ await refund(id,100);
+ await f.pool.db.exec("create function block_refund_exclusion() returns trigger language plpgsql as $$ begin if NEW.action='payout_exclude_refunded_orders' then raise exception 'Audit test failure'; end if; return NEW; end $$; create trigger block_exclusion before insert on audit_logs for each row execute function block_refund_exclusion()");
+ try{
+   assert.equal((await reconcile(payoutId)).status,400);
+   assert.equal((await f.pool.query('select * from seller_payout_items where payout_id=$1',[payoutId])).rowCount,2);
+   const p=(await f.pool.query('select * from seller_payouts where id=$1',[payoutId])).rows[0];
+   assert.equal(p.status,'failed');assert.equal(Number(p.net_amount),180);
+ }finally{await f.pool.db.exec('drop trigger block_exclusion on audit_logs; drop function block_refund_exclusion()');}
+ const fixed=await reconcile(payoutId);assert.equal(fixed.data.net,90);assert.equal(fixed.data.status,'available');
+});

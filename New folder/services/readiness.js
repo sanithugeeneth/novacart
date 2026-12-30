@@ -19,6 +19,7 @@ export function configurationReport(env) {
   try{const db=new URL(env.DATABASE_URL);if(!['postgres:','postgresql:'].includes(db.protocol)||!db.hostname||!db.pathname.slice(1))throw new Error();if(prod&&(!db.password||['novacart','postgres','password'].includes(decodeURIComponent(db.password))))core.issues.push('DATABASE_URL needs a non-default database password.');}catch{core.issues.push('DATABASE_URL must be a PostgreSQL connection URL.');}
   if(prod){
     const password=String(env.ADMIN_PASSWORD||'');
+    if(Buffer.byteLength(password)>72)core.issues.push('ADMIN_PASSWORD must be at most 72 bytes.');
     if(password.length<Math.max(12,Number(env.ADMIN_PASSWORD_MIN)||12)||!/[A-Za-z]/.test(password)||!/\d/.test(password)||!/[^A-Za-z0-9]/.test(password))core.issues.push('ADMIN_PASSWORD must include at least 12 characters, a letter, number and symbol.');
     if(String(env.METRICS_TOKEN||'').length<32||placeholder(env.METRICS_TOKEN))core.issues.push('METRICS_TOKEN must be a private random token of at least 32 characters.');
     if(env.ADMIN_MFA_REQUIRED==='false')core.issues.push('ADMIN_MFA_REQUIRED must remain enabled for production.');
@@ -27,7 +28,14 @@ export function configurationReport(env) {
     if(enabled(env.SEED_DEMO_PRODUCTS))core.warnings.push('Demo product seeding is enabled. Disable it before opening the store.');
   }
   for(const k of ['TAX_RATES_JSON','SHIPPING_ZONES_JSON'])if(env[k]){try{const value=JSON.parse(env[k]);if(!value||Array.isArray(value)||typeof value!=='object')throw new Error();}catch{core.issues.push(`${k} must be a JSON object.`);}}
-  const payments=group('stripe','Stripe payments',prod||Boolean(env.STRIPE_SECRET_KEY||env.STRIPE_WEBHOOK_SECRET),['STRIPE_SECRET_KEY','STRIPE_WEBHOOK_SECRET'],prod);
+  const mode=env.CHECKOUT_MODE||'card_and_cod';
+  if(!['cod_only','card_and_cod'].includes(mode))core.issues.push('CHECKOUT_MODE must be cod_only or card_and_cod.');
+  if(mode==='cod_only'){
+    core.warnings.push('Cash on delivery only. Keep Stripe credentials for any existing card orders.');
+    if(enabled(env.ENABLE_AMAZON_FORWARDING)||enabled(env.ENABLE_ALIEXPRESS_FORWARDING))core.issues.push('Supplier forwarding requires card checkout.');
+  }
+  const cardRequired=prod&&mode!=='cod_only';
+  const payments=group('stripe','Stripe payments',cardRequired||Boolean(env.STRIPE_SECRET_KEY||env.STRIPE_WEBHOOK_SECRET),['STRIPE_SECRET_KEY','STRIPE_WEBHOOK_SECRET'],cardRequired);
   if(payments.enabled){
     if(env.STRIPE_SECRET_KEY&&!/^sk_(test|live)_[A-Za-z0-9]+$/.test(env.STRIPE_SECRET_KEY))payments.issues.push('STRIPE_SECRET_KEY must be a Stripe secret API key.');
     if(env.STRIPE_WEBHOOK_SECRET&&!/^whsec_[A-Za-z0-9]+$/.test(env.STRIPE_WEBHOOK_SECRET))payments.issues.push('STRIPE_WEBHOOK_SECRET must be the signing secret for this endpoint.');
@@ -68,7 +76,7 @@ export function configurationReport(env) {
   }
   for(const item of [google,apple,vision])if(item.enabled)item.warnings.push('Provider acceptance still requires a live functional check.');
   for(const item of checks)item.state=!item.enabled?'disabled':item.issues.length?'incomplete':'configured';
-  return {version:'21.2.0',environment:prod?'production':'development',configurationPassed:checks.every(x=>!x.issues.length),liveVerified:false,checks};
+  return {version:'22.0.0',environment:prod?'production':'development',configurationPassed:checks.every(x=>!x.issues.length),liveVerified:false,checks};
 }
 export async function databaseReport(pool) {
   const tables=['users','sessions','products','orders','order_items','refunds','stripe_events','email_outbox','sellers','seller_orders','seller_payouts','seller_payout_items','seller_payout_refund_adjustments','seller_payout_refund_offsets','admin_email_challenges','oauth_states','oauth_accounts','integration_usage','visual_searches','supplier_products','supplier_orders'];
@@ -76,5 +84,6 @@ export async function databaseReport(pool) {
   const missing=tables.filter(t=>!rows.some(r=>r.tablename===t));
   const columns=(await pool.query("select column_name from information_schema.columns where table_schema='public' and table_name='refunds' and column_name in ('request_key','request_hash','request_payload','submission_state','submitted_at')")).rows;
   const ops=(await pool.query("select column_name from information_schema.columns where table_schema='public' and table_name='supplier_orders' and column_name in ('fulfillment_status','supplier_payment_status','cancel_status','packages','last_sync_at','next_sync_at','sync_until')")).rows;
-  return {connected:true,supplierOperationsMigrationApplied:ops.length===7,schemaCurrent:!missing.length&&columns.length===5&&ops.length===7,missingTables:missing,refundMigrationApplied:columns.length===5};
+  const checkout=(await pool.query("select column_name from information_schema.columns where table_schema='public' and table_name='orders' and column_name in ('checkout_hash','guest_token_hash','guest_expires_at')")).rows;
+  return {connected:true,checkoutMigrationApplied:checkout.length===3,supplierOperationsMigrationApplied:ops.length===7,schemaCurrent:!missing.length&&columns.length===5&&ops.length===7&&checkout.length===3,missingTables:missing,refundMigrationApplied:columns.length===5};
 }
