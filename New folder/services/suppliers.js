@@ -1,7 +1,7 @@
 import {registerSupplierOperations,supplierView} from './supplier-operations.js';
 import crypto from 'node:crypto';
 import {IntegrationError} from './provider-http.js';
-import {supplierAdapters} from './supplier-adapters.js';
+import {supplierAdapters,exactAliReferences} from './supplier-adapters.js';
 
 const fingerprint=body=>crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex');
 const reference=(order,provider)=>'NC'+fingerprint(provider+':'+order).slice(0,32);
@@ -116,11 +116,12 @@ export function registerSuppliers({app,pool,env,adminOnly,csrfOk,audit,fetcher=f
     // Persist the intent BEFORE the network call. A timeout/crash never triggers a retry.
     try{
       const response=await adapters.forward(provider,shipment.payload);
-      await pool.query(`update supplier_orders set status='submitted',external_ids=$2,message=$3,updated_at=now() where id=$1`,[shipment.id,JSON.stringify(response.externalIds),response.message]);
+      const accepted=await pool.query(`update supplier_orders set status='submitted',external_ids=$2,message=$3,updated_at=now(),next_sync_at=now() where id=$1 and status='submitting' returning id`,[shipment.id,JSON.stringify(response.externalIds),response.message]);
+      if(!accepted.rowCount)throw new IntegrationError('A different provider decision was recorded. Check shipment history.',409);
       await audit(req.session.uid,'supplier_forward','order',shipment.order_id,{provider,reference:shipment.reference,externalIds:response.externalIds});
       return res.json({...response,orderId:shipment.order_id,reference:shipment.reference});
     }catch(error){
-      await pool.query(`update supplier_orders set status='unknown',message=$2,updated_at=now() where id=$1`,[shipment.id,'Acceptance was not confirmed. Verify the supplier account before any further action.']).catch(()=>{});
+      await pool.query(`update supplier_orders set status='unknown',message=$2,updated_at=now() where id=$1 and status='submitting'`,[shipment.id,'Acceptance was not confirmed. Verify the supplier account before any further action.']).catch(()=>{});
       throw new IntegrationError('Supplier acceptance is unconfirmed. This shipment is locked against duplicate submission. Check the fulfillment ledger.',502);
     }
   }));
@@ -131,7 +132,8 @@ export function registerSuppliers({app,pool,env,adminOnly,csrfOk,audit,fetcher=f
     if(row.status==='submitting'&&Date.now()-new Date(row.updated_at).getTime()<120000)throw new IntegrationError('A request may still be running. Check again in two minutes.',409);
     if(row.provider!=='amazon')throw new IntegrationError('Verify this reference in AliExpress and contact supplier support. Automatic resubmission is intentionally blocked when acceptance is unknown.',409);
     const result=await adapters.reconcileAmazon(row.reference,row.payload);
-    await pool.query(`update supplier_orders set status='submitted',external_ids=$2,message=$3,updated_at=now() where id=$1`,[row.id,JSON.stringify(result.externalIds),result.message]);
+    const updated=await pool.query(`update supplier_orders set status='submitted',external_ids=$2,message=$3,updated_at=now(),next_sync_at=now() where id=$1 and status=$4 and (sync_until is null or sync_until<now()) returning id`,[row.id,JSON.stringify(result.externalIds),result.message,row.status]);
+    if(!updated.rowCount)throw new IntegrationError('The shipment changed or a status check is running. Refresh the ledger.',409);
     await audit(req.session.uid,'supplier_reconcile','order',row.order_id,{provider:row.provider,reference:row.reference});res.json(result);
   }));
   app.post('/api/admin/supplier-orders/:id/resolve',adminOnly,endpoint(async(req,res)=>{
@@ -143,9 +145,11 @@ export function registerSuppliers({app,pool,env,adminOnly,csrfOk,audit,fetcher=f
       await client.query('begin');
       const row=(await client.query('select * from supplier_orders where id::text=$1 for update',[req.params.id])).rows[0];
       if(!row||!['unknown','submitting'].includes(row.status))throw new IntegrationError('Only an unconfirmed submission can be manually resolved.',409);
+      if(row.sync_until&&new Date(row.sync_until).getTime()>Date.now())throw new IntegrationError('Wait for the status check to complete before recording the outcome.',409);
+      if(outcome==='accepted'&&row.provider==='aliexpress'&&!exactAliReferences(externalIds))throw new IntegrationError('Enter one to twenty unique AliExpress order IDs, using 5 to 30 digits each.',400);
       if(Date.now()-new Date(row.updated_at).getTime()<120000)throw new IntegrationError('Wait at least two minutes, then verify the final outcome with the provider.',409);
       const message=outcome==='accepted'?'Administrator verified provider acceptance.':'Administrator verified that no provider order was created. A new preview is required before retrying.';
-      await client.query('update supplier_orders set status=$2,external_ids=$3,message=$4,updated_at=now() where id=$1',[row.id,outcome==='accepted'?'submitted':'rejected',JSON.stringify(outcome==='accepted'?externalIds:[]),message]);
+      await client.query("update supplier_orders set status=$2,external_ids=$3,message=$4,updated_at=now(),next_sync_at=now(),sync_error='',sync_token=null,sync_until=null where id=$1",[row.id,outcome==='accepted'?'submitted':'rejected',JSON.stringify(outcome==='accepted'?externalIds:[]),message]);
       // Resolution evidence and the earlier payload hash survive any later preview.
       await client.query(`insert into audit_logs(actor_user_id,action,entity_type,entity_id,details) values($1,'supplier_manual_resolution','order',$2,$3)`,[req.session.uid,row.order_id,JSON.stringify({provider:row.provider,reference:row.reference,requestHash:row.request_hash,outcome,evidence:evidence.trim(),externalIds:outcome==='accepted'?externalIds:[]})]);
       await client.query('commit');res.json({message,manualVerification:true});

@@ -35,3 +35,49 @@ test('provider probe does not import; scheduled stock refresh preserves retail p
 test('Amazon delivery requires matched package delivery evidence, not just fulfillment completion',async()=>{
  const f=await operationsFixture();try{f.state.amazon='Complete';f.state.packages=true;await f.sync();assert.equal((await f.read()).fulfillment_status,'shipped');f.state.delivery='DELIVERED';f.state.missingPackage=true;await f.sync();assert.equal((await f.read()).fulfillment_status,'shipped');f.state.missingPackage=false;await f.sync();assert.equal((await f.read()).fulfillment_status,'delivered');f.state.delivery='IN_TRANSIT';await f.sync();assert.equal((await f.read()).fulfillment_status,'delivered');}finally{await f.close();}
 });
+test('AliExpress payment review rechecks each reference, holds contradictory statuses, and never marks an order paid manually',async t=>{
+ const f=await operationsFixture({provider:'aliexpress'});t.after(()=>f.close());
+ const path='/api/admin/supplier-orders/'+f.row.id+'/payment-review';
+ assert.equal((await f.post(path,{},f.accounts.buyer)).status,403);
+ assert.equal((await f.api(path,{method:'POST',account:f.admin,csrf:null,body:{}})).status,403);
+ assert.equal(f.state.requests.length,0);
+ f.state.references={'9000000000123':'WAIT_SELLER_SEND_GOODS','9000000000124':'PLACE_ORDER_SUCCESS'};
+ await f.pool.query('update supplier_orders set external_ids=$2 where id=$1',[f.row.id,JSON.stringify(Object.keys(f.state.references))]);
+ let r=await f.post(path,{payment:'paid'});
+ assert.equal(r.status,200,JSON.stringify(r.data));assert.equal(r.data.payment,'partially_paid');
+ assert.deepEqual(r.data.references.map(x=>x.reviewInAccount),[false,true]);
+ assert.equal(f.state.reads,2);
+ f.state.references['9000000000123']='PLACE_ORDER_SUCCESS';
+ r=await f.post(path);assert.equal(r.data.payment,'review');assert.match(r.data.hold,/previously paid/i);
+ assert.equal((await f.post(path)).data.references.some(x=>x.reviewInAccount),false);
+ f.state.references['9000000000123']='WAIT_SELLER_SEND_GOODS';
+ f.state.references['9000000000124']='WAIT_SELLER_SEND_GOODS';
+ assert.equal((await f.post(path)).data.payment,'paid');
+ f.state.wrong=true;r=await f.post(path);assert.equal(r.status,502);assert.equal(r.data.references,undefined);
+ assert.equal((await f.read()).supplier_payment_status,'paid');
+ assert.equal((await f.pool.query("select payment_status from orders where id=$1",[f.row.oid])).rows[0].payment_status,'paid');
+});
+test('refunds and cancellations block payment handoff; manual decisions cannot contradict dispatch or regress on stale reads',async t=>{
+ const f=await operationsFixture({provider:'aliexpress'});t.after(()=>f.close());
+ const base='/api/admin/supplier-orders/'+f.row.id;
+ const review=()=>f.post(base+'/payment-review');
+ await f.pool.query("update orders set payment_status='refunded' where id=$1",[f.row.oid]);
+ assert.match((await review()).data.hold,/refund/);
+ await f.pool.query("update orders set payment_status='paid' where id=$1",[f.row.oid]);
+ await f.pool.query("update supplier_orders set sync_until=now()+interval '10 minutes' where id=$1",[f.row.id]);
+ assert.equal((await f.cancel()).status,409);
+ await f.pool.query('update supplier_orders set sync_until=null where id=$1',[f.row.id]);
+ assert.equal((await f.cancel()).data.cancelStatus,'manual_required');
+ const blocked=await review();assert.match(blocked.data.hold,/cancellation/);assert.equal(blocked.data.references[0].reviewInAccount,false);
+ const evidence={providerChecked:true,evidence:'Provider staff confirmed every reference. Case 12345.',outcome:'confirmed'};
+ await f.pool.query("update supplier_orders set fulfillment_status='partially_shipped' where id=$1",[f.row.id]);
+ assert.equal((await f.post(base+'/cancel-review',evidence)).status,409);
+ await f.pool.query("update supplier_orders set fulfillment_status='pending' where id=$1",[f.row.id]);
+ assert.equal((await f.post(base+'/cancel-review',evidence)).status,200);
+ f.state.ali='IN_CANCEL';let result=await f.sync();
+ assert.equal(result.data.cancelStatus,'confirmed');assert.equal(result.data.fulfillmentStatus,'cancelled');
+ assert.match(result.data.syncError,/pending/);
+ f.state.ali='WAIT_BUYER_ACCEPT_GOODS';result=await f.sync();
+ assert.equal(result.data.fulfillmentStatus,'partially_shipped');assert.match(result.data.syncError,/despite cancellation/);
+ assert.equal((await f.post(base+'/cancel-review',evidence)).status,409);
+});

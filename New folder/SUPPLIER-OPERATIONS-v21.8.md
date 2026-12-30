@@ -14,7 +14,7 @@ tracking fixes remain included. This release also includes admin email OTP.
 | Amazon cancellation | Explicit request; durable intent, no duplicate retry, later outcome sync | Provider may reject cancellation after shipment begins |
 | Amazon charges | Shown as provider-account billing | Actual charges/payment handled by Amazon; this is not an invoice settlement check |
 | AliExpress tracking/payment state | Query each known DS order using signed requests; show pending payment separately | Your DS application's permissions, token, protocol and response compatibility |
-| AliExpress payment | Provider account handoff; status can be read later | No automatic debit/card/balance payment implemented |
+| AliExpress payment | Per-reference payment review; read again after the account handoff | No automatic debit/card/balance payment implemented |
 | AliExpress buyer cancellation | Audited task and manual provider outcome record; sync reports IN_CANCEL when returned | No verified buyer-cancellation API implemented |
 | Account check | Product read-only probe, no import/order/payment | Does not certify order creation, payment or cancellation access |
 | Scheduled jobs | Tracking every five minutes; stock every six hours, when enabled | App running, schema current, provider credentials/rate limits |
@@ -60,6 +60,25 @@ record a cancellation check with a minimum 20-character evidence/support
 reference; the audit records that this was manual verification. Payment is not
 marked successful by an administrator checkbox: known provider states drive the
 display. Unknown/unrecognized states stay unknown.
+
+In **Shipment ledger → Payment review**, NovaCart reads all AliExpress order
+references again, even when scheduled sync is off. It lists each reference and
+the state returned by the provider. Only outstanding references get a handoff
+instruction; open My Orders and match each reference and amount before taking
+action. **Check again** refreshes status after returning. A failed read, refund,
+return, cancellation, uncertain payment, contradictory paid-to-unpaid report or
+shipment already in transit blocks further payment instructions. The check is
+read-only at AliExpress and records the result locally. It cannot guarantee
+that the order remains unchanged after the check, and the provider account is
+the authoritative place to resolve discrepancies. Do not include card details,
+passwords or other secrets in cancellation evidence.
+
+For AliExpress, **Open cancellation task** records the intent only. Complete
+the request for each reference in My Orders and use **Check provider status**.
+If it is still pending, wait for the provider. Only record a decision after
+confirming the outcome for every reference. A request in progress does not
+overwrite a recorded final decision. Dispatch despite cancellation prompts
+review; a partial shipment cannot be marked fully cancelled.
 
 Neither supplier cancellation nor provider payment changes the customer's
 payment/refund record or releases local inventory. Handle refunds separately.

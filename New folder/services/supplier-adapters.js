@@ -1,10 +1,23 @@
 import crypto from 'node:crypto';
 import {providerJSON,enabled,IntegrationError} from './provider-http.js';
+import {countryCode} from './countries.js';
 
 const text=(v,n=240)=>String(v??'').trim().slice(0,n);
 const array=(v,key)=>Array.isArray(v)?v:Array.isArray(v?.[key])?v[key]:[];
 const stock=v=>Number.isInteger(Number(v))&&Number(v)>=0?Math.min(Number(v),1000000):null;
 const photo=v=>{try{const u=new URL(v);if(!['https:','http:'].includes(u.protocol))return '';u.protocol='https:';return u.toString();}catch{return '';}};
+// A truncated numeric order ID could point at a different purchase. Never
+// convert an imprecise JSON number to a "verified" identification string.
+export function exactAliReferences(values) {
+  if(!Array.isArray(values)||!values.length||values.length>20)return false;
+  return values.every(id=>(typeof id==='string'||Number.isSafeInteger(id))&&/^\d{5,30}$/.test(String(id)))
+    &&new Set(values.map(String)).size===values.length;
+}
+const paidAliStates=new Set(['WAIT_SELLER_SEND_GOODS','SELLER_PART_SEND_GOODS','WAIT_BUYER_ACCEPT_GOODS','FUND_PROCESSING']);
+export function aliPaymentState(status) {
+  if(paidAliStates.has(status))return 'paid';
+  return status==='PLACE_ORDER_SUCCESS'?'awaiting_payment':'unknown';
+}
 export function aliSignature(parameters,secret,protocol='iop') {
   const input=Object.keys(parameters).filter(k=>k!=='sign').sort().map(k=>k+parameters[k]).join('');
   return crypto.createHmac(protocol==='top'?'md5':'sha256',secret).update(input).digest('hex').toUpperCase();
@@ -76,7 +89,7 @@ export function supplierAdapters(env,fetcher=fetch) {
   }
   function payload(provider,order,items,reference) {
     const address=order.shipping_address||{};
-    const country=text(address.country,80).toUpperCase();
+    const country=countryCode(address.country);
     if(!/^[A-Z]{2}$/.test(country)||!address.fullName||!address.line1||!address.city||!address.postalCode||!order.phone)throw new IntegrationError('A complete delivery address, two-letter country and phone are required.',400);
     if(items.some(i=>i.supplier_snapshot.country!==country))throw new IntegrationError('The delivery country differs from the country used to sync these products.',409);
     if(items.length>100||items.reduce((n,i)=>n+i.qty,0)>250)throw new IntegrationError('This shipment exceeds the supported item limit.',400);
@@ -92,9 +105,9 @@ export function supplierAdapters(env,fetcher=fetch) {
     ready(provider,true);
     if(provider==='amazon'){await amazon('/fba/outbound/2020-07-01/fulfillmentOrders',{method:'POST',body:JSON.stringify(body)});return {externalIds:[body.sellerFulfillmentOrderId],status:'submitted',message:'Amazon accepted the fulfillment request.'};}
     const result=await ali('aliexpress.trade.buy.placeorder',{param_place_order_request4_open_api_d_t_o:JSON.stringify(body)});
-    const ids=array(result?.order_list,'number').map(String);
-    if(![true,'true'].includes(result?.is_success)||!ids.length||ids.some(x=>!/^\d+$/.test(x)))throw new IntegrationError('Supplier order acceptance could not be confirmed. Check AliExpress before any further action.');
-    return {externalIds:ids,status:'submitted',message:'Order created in AliExpress. Complete supplier payment in your approved account.'};
+    const ids=array(result?.order_list,'number');
+    if(![true,'true'].includes(result?.is_success)||!exactAliReferences(ids))throw new IntegrationError('Supplier order acceptance could not be confirmed. Check AliExpress before any further action.');
+    return {externalIds:ids.map(String),status:'submitted',message:'Order created in AliExpress. Check payment status in the shipment ledger before paying.'};
   }
   async function reconcileAmazon(reference,expected) {
     const response=await amazon('/fba/outbound/2020-07-01/fulfillmentOrders/'+encodeURIComponent(reference));
@@ -132,22 +145,22 @@ export function supplierAdapters(env,fetcher=fetch) {
       return {warnings:[...new Set(warnings)],fulfillment,payment:'provider_billed',cancel:state==='Cancelled'?'confirmed':state==='Cancelling'?'requested':null,packages,states:[{id:row.reference,status:state}],externalIds:[row.reference]};
     }
     const ids=row.external_ids;
-    if(!Array.isArray(ids)||!ids.length||ids.length>20||ids.some(id=>!/^\d{5,30}$/.test(String(id))))throw new IntegrationError('Exact AliExpress order references are required (up to 20 per shipment).');
+    if(!exactAliReferences(ids))throw new IntegrationError('Exact unique AliExpress order references are required (up to 20 per shipment).');
     const states=[],packages=[];
     for(const id of ids){
       const r=await ali('aliexpress.ds.trade.order.get',{order_id:String(id)});
       if(!r||typeof r.order_status!=='string'||!r.order_status)throw new IntegrationError('AliExpress order-query response is incompatible. Check DS API permissions.');
-      if(r.order_id!=null&&String(r.order_id)!==String(id))throw new IntegrationError('AliExpress returned a different order reference.');
+      if(r.order_id!=null&&(!exactAliReferences([r.order_id])||String(r.order_id)!==String(id)))throw new IntegrationError('AliExpress returned a different order reference.');
       const state=text(r.order_status,60),logistics=text(r.logistics_status,60);
-      states.push({id:String(id),status:state,logistics});
+      states.push({id:String(id),status:state,logistics,payment:aliPaymentState(state)});
       for(const p of array(r.logistics_info_list,'ae_order_logistics_info')){
         if(!p.logistics_no)continue;
         packages.push({key:String(id)+':'+text(p.logistics_no,160),trackingNumber:text(p.logistics_no,160),courier:text(p.logistics_service,100),status:logistics==='BUYER_ACCEPT_GOODS'?'delivered':logistics==='SELLER_SEND_GOODS'?'shipped':'processing'});
       }
     }
-    const paid=new Set(['WAIT_SELLER_SEND_GOODS','SELLER_PART_SEND_GOODS','WAIT_BUYER_ACCEPT_GOODS','FUND_PROCESSING']);
-    const payment=states.every(s=>paid.has(s.status))?'paid':states.every(s=>s.status==='PLACE_ORDER_SUCCESS')?'awaiting_payment':'unknown';
-    const fulfillment=states.every(s=>s.logistics==='BUYER_ACCEPT_GOODS')?'delivered':states.every(s=>s.logistics==='SELLER_SEND_GOODS')?'shipped':packages.some(p=>p.status==='shipped'||p.status==='delivered')?'partially_shipped':payment==='paid'?'processing':'pending';
+    const payment=states.every(s=>s.payment==='paid')?'paid':states.every(s=>s.payment==='awaiting_payment')?'awaiting_payment':states.every(s=>s.payment!=='unknown')?'partially_paid':'unknown';
+    const dispatched=s=>['BUYER_ACCEPT_GOODS','SELLER_SEND_GOODS'].includes(s.logistics)||['SELLER_PART_SEND_GOODS','WAIT_BUYER_ACCEPT_GOODS'].includes(s.status);
+    const fulfillment=states.every(s=>s.logistics==='BUYER_ACCEPT_GOODS')?'delivered':states.every(s=>['BUYER_ACCEPT_GOODS','SELLER_SEND_GOODS'].includes(s.logistics))?'shipped':states.some(dispatched)?'partially_shipped':payment==='paid'?'processing':'pending';
     return {fulfillment,payment,cancel:states.some(s=>s.status==='IN_CANCEL')?'requested':null,packages,states,externalIds:ids};
   }
   async function cancelAmazon(row){
